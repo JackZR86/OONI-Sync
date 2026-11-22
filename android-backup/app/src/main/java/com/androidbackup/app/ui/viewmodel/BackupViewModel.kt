@@ -816,6 +816,13 @@ class BackupViewModel(
         val pendingRequest = readPendingDriveAuthRequest()
         clearPendingDriveAuthRequest()
 
+        if (android.util.Log.isLoggable("BackupViewModel", android.util.Log.DEBUG)) {
+            android.util.Log.d(
+                "BackupViewModel",
+                "onDriveAuthorizationActivityResult: resultCode=$resultCode, hasData=${data != null}"
+            )
+        }
+
         isDriveOperationDispatching = true
         viewModelScope.launch {
             try {

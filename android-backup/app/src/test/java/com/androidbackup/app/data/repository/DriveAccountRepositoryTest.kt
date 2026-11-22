@@ -715,4 +715,173 @@ class DriveAccountRepositoryTest {
         assertNull(dao.getAccount())
         assertEquals(DriveSessionAuthState.NotLinked, repo.observeSessionAuthState().first())
     }
+
+    @Test
+    fun completeAuthorization_resultCanceledWithNonNullValidIntent_completesLinkSuccessfully() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val dao = FakeLinkedDriveAccountDao(null)
+        val gateway = FakeDriveAuthGateway().apply {
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+            extractedResult = DriveGatewayAuthResult.Authorized(
+                accessToken = "tok-valid",
+                grantedScopes = listOf(DriveOAuthConstants.DRIVE_FILE_SCOPE)
+            )
+        }
+        val identityClient = FakeDriveIdentityClient().apply {
+            responses.addLast(Result.success(DriveUserIdentity("perm-canceled-ok", "user@example.com", "User Canceled OK")))
+        }
+        val repo = DriveAccountRepository(dao, gateway, identityClient, dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.INITIAL_LINK)
+        assertTrue(step1 is DriveAuthStepOutcome.NeedsResolution)
+
+        // resultCodeOk = false (es. RESULT_CANCELED) ma con Intent non nullo (hasData = true)
+        val step2 = repo.completeAuthorizationFromIntent(
+            resultCodeOk = false,
+            hasData = true,
+            pendingRequest = (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest,
+            extractResult = { gateway.extractAuthorizationResultFromIntent(Intent()) }
+        )
+
+        assertTrue(step2 is DriveAuthStepOutcome.Completed)
+        val persisted = dao.getAccount()
+        assertNotNull(persisted)
+        assertEquals("perm-canceled-ok", persisted!!.permissionId)
+        assertEquals("user@example.com", persisted.emailAddress)
+    }
+
+    @Test
+    fun completeAuthorization_resultOkWithValidIntent_completesLinkSuccessfully() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val dao = FakeLinkedDriveAccountDao(null)
+        val gateway = FakeDriveAuthGateway().apply {
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+            extractedResult = DriveGatewayAuthResult.Authorized(
+                accessToken = "tok-ok",
+                grantedScopes = listOf(DriveOAuthConstants.DRIVE_FILE_SCOPE)
+            )
+        }
+        val identityClient = FakeDriveIdentityClient().apply {
+            responses.addLast(Result.success(DriveUserIdentity("perm-ok", "ok@example.com", "User OK")))
+        }
+        val repo = DriveAccountRepository(dao, gateway, identityClient, dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.INITIAL_LINK)
+        assertTrue(step1 is DriveAuthStepOutcome.NeedsResolution)
+
+        val step2 = repo.completeAuthorizationFromIntent(
+            resultCodeOk = true,
+            hasData = true,
+            pendingRequest = (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest,
+            extractResult = { gateway.extractAuthorizationResultFromIntent(Intent()) }
+        )
+
+        assertTrue(step2 is DriveAuthStepOutcome.Completed)
+        val persisted = dao.getAccount()
+        assertNotNull(persisted)
+        assertEquals("perm-ok", persisted!!.permissionId)
+    }
+
+    @Test
+    fun completeAuthorization_resultCanceledWithNullIntent_returnsCancelledOutcome() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val dao = FakeLinkedDriveAccountDao(null)
+        val gateway = FakeDriveAuthGateway().apply {
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+        }
+        val repo = DriveAccountRepository(dao, gateway, FakeDriveIdentityClient(), dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.INITIAL_LINK)
+        assertTrue(step1 is DriveAuthStepOutcome.NeedsResolution)
+
+        val step2 = repo.completeAuthorizationFromIntent(
+            resultCodeOk = false,
+            hasData = false,
+            pendingRequest = (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest,
+            extractResult = { DriveGatewayAuthResult.Cancelled }
+        )
+
+        assertTrue(step2 is DriveAuthStepOutcome.Cancelled)
+        assertNull(dao.getAccount())
+        assertEquals(0, dao.writeCount)
+    }
+
+    @Test
+    fun completeAuthorization_resultOkWithNullIntent_returnsFailedOutcomeNotCancelled() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val dao = FakeLinkedDriveAccountDao(null)
+        val gateway = FakeDriveAuthGateway().apply {
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+        }
+        val repo = DriveAccountRepository(dao, gateway, FakeDriveIdentityClient(), dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.INITIAL_LINK)
+        assertTrue(step1 is DriveAuthStepOutcome.NeedsResolution)
+
+        val step2 = repo.completeAuthorizationFromIntent(
+            resultCodeOk = true,
+            hasData = false,
+            pendingRequest = (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest,
+            extractResult = { DriveGatewayAuthResult.Cancelled }
+        )
+
+        assertTrue(step2 is DriveAuthStepOutcome.Failed)
+        assertFalse(step2 is DriveAuthStepOutcome.Cancelled)
+        assertTrue((step2 as DriveAuthStepOutcome.Failed).reason.contains("RESULT_OK senza Intent"))
+        assertNull(dao.getAccount())
+        assertEquals(0, dao.writeCount)
+    }
+
+    @Test
+    fun completeAuthorization_nonNullIntentWithInvalidGoogleResult_returnsFailedOutcomeAndNeverWritesRoom() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val dao = FakeLinkedDriveAccountDao(null)
+        val gateway = FakeDriveAuthGateway().apply {
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+            extractedResult = DriveGatewayAuthResult.Failed("Errore Google API 10")
+        }
+        val repo = DriveAccountRepository(dao, gateway, FakeDriveIdentityClient(), dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.INITIAL_LINK)
+        assertTrue(step1 is DriveAuthStepOutcome.NeedsResolution)
+
+        val step2 = repo.completeAuthorizationFromIntent(
+            resultCodeOk = true,
+            hasData = true,
+            pendingRequest = (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest,
+            extractResult = { gateway.extractAuthorizationResultFromIntent(Intent()) }
+        )
+
+        assertTrue(step2 is DriveAuthStepOutcome.Failed)
+        assertEquals("Errore Google API 10", (step2 as DriveAuthStepOutcome.Failed).reason)
+        assertNull(dao.getAccount())
+        assertEquals(0, dao.writeCount)
+    }
+
+    @Test
+    fun completeAuthorization_cancelDuringSwitchAccount_preservesPreviousAccountInRoom() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val initial = sampleEntity(permissionId = "perm-old", email = "old@example.com")
+        val dao = FakeLinkedDriveAccountDao(initial)
+        val gateway = FakeDriveAuthGateway().apply {
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+        }
+        val repo = DriveAccountRepository(dao, gateway, FakeDriveIdentityClient(), dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.SWITCH_ACCOUNT)
+        assertTrue(step1 is DriveAuthStepOutcome.NeedsResolution)
+
+        val cancelOutcome = repo.completeAuthorizationFromIntent(
+            resultCodeOk = false,
+            hasData = false,
+            pendingRequest = (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest,
+            extractResult = { DriveGatewayAuthResult.Cancelled }
+        )
+
+        assertTrue(cancelOutcome is DriveAuthStepOutcome.Cancelled)
+        val currentAccount = dao.getAccount()
+        assertNotNull(currentAccount)
+        assertEquals("perm-old", currentAccount!!.permissionId)
+        assertEquals("old@example.com", currentAccount.emailAddress)
+    }
 }

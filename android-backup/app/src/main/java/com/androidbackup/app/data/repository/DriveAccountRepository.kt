@@ -289,11 +289,18 @@ class DriveAccountRepository(
             }
 
             val existing = linkedDriveAccountDao.getAccount()?.toDomainModel()
-            if (!resultCodeOk || !hasData) {
+            if (!hasData) {
                 restoreNonBusyOverlay(existing)
-                return@withContext DriveAuthStepOutcome.Cancelled(
-                    "Operazione Google Drive annullata dall'utente."
-                )
+                return@withContext if (!resultCodeOk) {
+                    DriveAuthStepOutcome.Cancelled(
+                        "Operazione Google Drive annullata dall'utente."
+                    )
+                } else {
+                    DriveAuthStepOutcome.Failed(
+                        reason = "Risultato autorizzazione anomalo: RESULT_OK senza Intent restituito da Google Play Services.",
+                        requiresReauth = false
+                    )
+                }
             }
 
             // Assicura stato InProgress durante la verifica network about.get

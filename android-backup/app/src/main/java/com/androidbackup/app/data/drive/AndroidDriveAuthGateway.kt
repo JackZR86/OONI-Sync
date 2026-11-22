@@ -12,6 +12,7 @@ import com.google.android.gms.auth.api.identity.RevokeAccessRequest
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.tasks.await
@@ -164,9 +165,13 @@ class AndroidDriveAuthGateway(
                 )
             }
         } catch (e: ApiException) {
-            DriveGatewayAuthResult.Failed(
-                message = "Errore nel completamento dell'autorizzazione Google (codice ${e.statusCode})."
-            )
+            if (e.statusCode == CommonStatusCodes.CANCELED) {
+                DriveGatewayAuthResult.Cancelled
+            } else {
+                DriveGatewayAuthResult.Failed(
+                    message = "Errore nel completamento dell'autorizzazione Google (codice ${e.statusCode})."
+                )
+            }
         } catch (e: Exception) {
             DriveGatewayAuthResult.Failed(
                 message = "Impossibile leggere il risultato dell'autorizzazione Google: ${e.javaClass.simpleName}."
