@@ -12,6 +12,7 @@ import com.androidbackup.app.data.model.DriveAuthFlowPurpose
 import com.androidbackup.app.data.model.DriveDisconnectOutcome
 import com.androidbackup.app.data.model.DriveOAuthConstants
 import com.androidbackup.app.data.model.DriveSessionAuthState
+import com.androidbackup.app.data.model.DriveStorageQuota
 import com.androidbackup.app.data.model.DriveUserIdentity
 import com.androidbackup.app.data.model.LinkedDriveAccount
 import com.androidbackup.app.data.model.PendingDriveAuthRequest
@@ -24,6 +25,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
@@ -77,6 +80,9 @@ class DriveAccountRepository(
     private val operationMutex = Mutex()
     private val _runtimeOverlay = MutableStateFlow<RuntimeAuthOverlay>(RuntimeAuthOverlay.UnverifiedInSession)
     private var previousOverlayBeforeBusy: RuntimeAuthOverlay = RuntimeAuthOverlay.UnverifiedInSession
+
+    private val _storageQuota = MutableStateFlow<DriveStorageQuota?>(null)
+    val storageQuotaFlow: StateFlow<DriveStorageQuota?> = _storageQuota.asStateFlow()
 
     val linkedAccountFlow: Flow<LinkedDriveAccount?> = linkedDriveAccountDao
         .observeAccount()
@@ -559,7 +565,12 @@ class DriveAccountRepository(
                     linkedDriveAccountDao.replaceAccount(LinkedDriveAccountEntity.fromDomainModel(savedAccount))
                 }
                 _runtimeOverlay.value = RuntimeAuthOverlay.VerifiedInSession(identity.permissionId, now)
+                _storageQuota.value = identity.storageQuota
                 DriveAuthStepOutcome.Completed(account = savedAccount, replacedExisting = !sameAccount)
+            }
+        }.also { outcome ->
+            if (outcome is DriveAuthStepOutcome.Completed) {
+                _storageQuota.value = identity.storageQuota
             }
         }
     }
@@ -575,11 +586,15 @@ class DriveAccountRepository(
         when (request.purpose) {
             DriveAuthFlowPurpose.INITIAL_LINK -> {
                 _runtimeOverlay.value = RuntimeAuthOverlay.UnverifiedInSession
+                _storageQuota.value = null
             }
 
             DriveAuthFlowPurpose.SWITCH_ACCOUNT -> {
-                // In caso di fallimento durante il cambio account, l'associazione precedente resta intatta
+                // In caso di fallimento durante il cambio account, l'associazione e la quota precedenti restano intatte
                 restoreNonBusyOverlay(existingAccount)
+                if (existingAccount == null) {
+                    _storageQuota.value = null
+                }
             }
 
             DriveAuthFlowPurpose.REVERIFY -> {
@@ -601,6 +616,7 @@ class DriveAccountRepository(
                     }
                 } else {
                     _runtimeOverlay.value = RuntimeAuthOverlay.UnverifiedInSession
+                    _storageQuota.value = null
                 }
             }
         }
@@ -699,6 +715,7 @@ class DriveAccountRepository(
             )
             linkedDriveAccountDao.upsertAccount(LinkedDriveAccountEntity.fromDomainModel(updated))
             _runtimeOverlay.value = RuntimeAuthOverlay.VerifiedInSession(updated.permissionId, now)
+            _storageQuota.value = identity.storageQuota
             DebugSilentTokenCheckOutcome.Success(
                 "Token silenzioso ottenuto tramite Application Context (senza UI) e identità Drive verificata."
             )
@@ -800,6 +817,7 @@ class DriveAccountRepository(
                 when (val result = authGateway.revokeAccess(email)) {
                     DriveGatewayRevokeResult.Succeeded -> {
                         remoteRevokeSucceeded = true
+                        _storageQuota.value = null
                         val localCleanupError = withContext(NonCancellable) {
                             try {
                                 linkedDriveAccountDao.deleteAll()
@@ -843,7 +861,7 @@ class DriveAccountRepository(
                     }
 
                     is DriveGatewayRevokeResult.Failed -> {
-                        // NON cancellare automaticamente la riga Room
+                        // NON cancellare automaticamente la riga Room né la quota dell'account ancora collegato
                         restoreNonBusyOverlay(existing)
                         DriveDisconnectOutcome.RemoteRevokeFailed(result.message)
                     }
@@ -851,6 +869,7 @@ class DriveAccountRepository(
             } catch (c: CancellationException) {
                 withContext(NonCancellable) {
                     if (remoteRevokeSucceeded) {
+                        _storageQuota.value = null
                         runCatching { linkedDriveAccountDao.deleteAll() }
                         val remaining = safeGetAccountForRestoreLocked(null)
                         if (remaining != null) {
@@ -892,6 +911,7 @@ class DriveAccountRepository(
 
             linkedDriveAccountDao.deleteAll()
             _runtimeOverlay.value = RuntimeAuthOverlay.UnverifiedInSession
+            _storageQuota.value = null
             DriveDisconnectOutcome.LocalUnlinkOnly
         }
     }

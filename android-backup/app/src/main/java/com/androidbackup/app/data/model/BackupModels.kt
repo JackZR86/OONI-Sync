@@ -88,14 +88,20 @@ data class AppSettings(
  * Stato della quota Google Drive (completamente separata dai mock con flag trasparente)
  */
 data class GoogleStorageQuota(
-    val totalBytes: Long = 15L * 1024 * 1024 * 1024, // 15 GB standard
-    val usedBytes: Long = 0L,
-    val appUsedBytes: Long = 0L,
-    val trashBytes: Long = 0L,
-    val isMock: Boolean = true
+    val totalBytes: Long? = 15L * 1024 * 1024 * 1024,
+    val usedBytes: Long? = 0L,
+    val appUsedBytes: Long? = 0L,
+    val driveUsedBytes: Long? = null,
+    val trashBytes: Long? = 0L,
+    val isMock: Boolean = true,
+    val isUnlimited: Boolean = false
 ) {
-    val usagePercentage: Float
-        get() = if (totalBytes > 0) ((usedBytes.toFloat() / totalBytes) * 100f).coerceIn(0f, 100f) else 0f
+    val usagePercentage: Float?
+        get() {
+            val total = totalBytes ?: return null
+            val used = usedBytes ?: return null
+            return if (total > 0L) ((used.toFloat() / total.toFloat()) * 100f).coerceIn(0f, 100f) else null
+        }
 }
 
 /**

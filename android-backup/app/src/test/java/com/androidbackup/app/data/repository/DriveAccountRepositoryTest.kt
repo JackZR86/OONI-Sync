@@ -884,4 +884,115 @@ class DriveAccountRepositoryTest {
         assertEquals("perm-old", currentAccount!!.permissionId)
         assertEquals("old@example.com", currentAccount.emailAddress)
     }
+
+    @Test
+    fun switchAccountFailed_preservesPreviousStorageQuota() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val initial = sampleEntity(permissionId = "perm-old", email = "old@example.com")
+        val dao = FakeLinkedDriveAccountDao(initial)
+        val gateway = FakeDriveAuthGateway().apply {
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+            extractedResult = DriveGatewayAuthResult.Authorized("tok-old", listOf(DriveOAuthConstants.DRIVE_FILE_SCOPE))
+        }
+        val expectedQuota = com.androidbackup.app.data.model.DriveStorageQuota(100L, 50L, 20L, 5L)
+        val identityClient = FakeDriveIdentityClient().apply {
+            responses.addLast(Result.success(DriveUserIdentity("perm-old", "old@example.com", "Old User", expectedQuota)))
+        }
+        val repo = DriveAccountRepository(dao, gateway, identityClient, dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.REVERIFY)
+        repo.completeAuthorizationFromIntent(true, true, (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest) {
+            gateway.extractAuthorizationResultFromIntent(Intent())
+        }
+        assertEquals(expectedQuota, repo.storageQuotaFlow.value)
+
+        gateway.interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+        val step2 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.SWITCH_ACCOUNT)
+        val failOutcome = repo.completeAuthorizationFromIntent(false, false, (step2 as DriveAuthStepOutcome.NeedsResolution).pendingRequest) {
+            DriveGatewayAuthResult.Cancelled
+        }
+        assertTrue(failOutcome is DriveAuthStepOutcome.Cancelled)
+        assertEquals(expectedQuota, repo.storageQuotaFlow.value)
+    }
+
+    @Test
+    fun disconnectRemoteRevokeFailed_preservesStorageQuota() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val initial = sampleEntity(permissionId = "perm-1", email = "user1@example.com")
+        val dao = FakeLinkedDriveAccountDao(initial)
+        val gateway = FakeDriveAuthGateway().apply {
+            revokeResult = DriveGatewayRevokeResult.Failed("Network error on revoke")
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+            extractedResult = DriveGatewayAuthResult.Authorized("tok-1", listOf(DriveOAuthConstants.DRIVE_FILE_SCOPE))
+        }
+        val expectedQuota = com.androidbackup.app.data.model.DriveStorageQuota(100L, 50L, 20L, 5L)
+        val identityClient = FakeDriveIdentityClient().apply {
+            responses.addLast(Result.success(DriveUserIdentity("perm-1", "user1@example.com", "User 1", expectedQuota)))
+        }
+        val repo = DriveAccountRepository(dao, gateway, identityClient, dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.REVERIFY)
+        repo.completeAuthorizationFromIntent(true, true, (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest) {
+            gateway.extractAuthorizationResultFromIntent(Intent())
+        }
+        assertEquals(expectedQuota, repo.storageQuotaFlow.value)
+
+        val outcome = repo.disconnectWithRemoteRevoke()
+        assertTrue(outcome is DriveDisconnectOutcome.RemoteRevokeFailed)
+        assertEquals(expectedQuota, repo.storageQuotaFlow.value)
+    }
+
+    @Test
+    fun disconnectRemoteRevokeSucceeded_clearsStorageQuota() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val initial = sampleEntity(permissionId = "perm-1", email = "user1@example.com")
+        val dao = FakeLinkedDriveAccountDao(initial)
+        val gateway = FakeDriveAuthGateway().apply {
+            revokeResult = DriveGatewayRevokeResult.Succeeded
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+            extractedResult = DriveGatewayAuthResult.Authorized("tok-1", listOf(DriveOAuthConstants.DRIVE_FILE_SCOPE))
+        }
+        val expectedQuota = com.androidbackup.app.data.model.DriveStorageQuota(100L, 50L, 20L, 5L)
+        val identityClient = FakeDriveIdentityClient().apply {
+            responses.addLast(Result.success(DriveUserIdentity("perm-1", "user1@example.com", "User 1", expectedQuota)))
+        }
+        val repo = DriveAccountRepository(dao, gateway, identityClient, dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.REVERIFY)
+        repo.completeAuthorizationFromIntent(true, true, (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest) {
+            gateway.extractAuthorizationResultFromIntent(Intent())
+        }
+        assertEquals(expectedQuota, repo.storageQuotaFlow.value)
+
+        val outcome = repo.disconnectWithRemoteRevoke()
+        assertTrue(outcome is DriveDisconnectOutcome.RemoteRevokeSucceeded)
+        assertNull(repo.storageQuotaFlow.value)
+    }
+
+    @Test
+    fun confirmLocalOnlyDisconnect_clearsStorageQuotaAndUnlinksRoom() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val initial = sampleEntity(permissionId = "perm-1", email = "user1@example.com")
+        val dao = FakeLinkedDriveAccountDao(initial)
+        val gateway = FakeDriveAuthGateway().apply {
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender()))
+            extractedResult = DriveGatewayAuthResult.Authorized("tok-1", listOf(DriveOAuthConstants.DRIVE_FILE_SCOPE))
+        }
+        val expectedQuota = com.androidbackup.app.data.model.DriveStorageQuota(100L, 50L, 20L, 5L)
+        val identityClient = FakeDriveIdentityClient().apply {
+            responses.addLast(Result.success(DriveUserIdentity("perm-1", "user1@example.com", "User 1", expectedQuota)))
+        }
+        val repo = DriveAccountRepository(dao, gateway, identityClient, dispatcher)
+
+        val step1 = repo.beginInteractiveAuthorization(DriveAuthFlowPurpose.REVERIFY)
+        repo.completeAuthorizationFromIntent(true, true, (step1 as DriveAuthStepOutcome.NeedsResolution).pendingRequest) {
+            gateway.extractAuthorizationResultFromIntent(Intent())
+        }
+        assertEquals(expectedQuota, repo.storageQuotaFlow.value)
+
+        val outcome = repo.confirmLocalOnlyDisconnect()
+        assertEquals(DriveDisconnectOutcome.LocalUnlinkOnly, outcome)
+        assertNull(repo.storageQuotaFlow.value)
+        assertNull(dao.getAccount())
+    }
 }

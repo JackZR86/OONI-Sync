@@ -117,6 +117,21 @@ class BackupViewModel(
                 folderRepository.foldersFlow.collect { realFolders ->
                     _realFolders.value = realFolders
                     updateFoldersInUi(realFolders)
+                    if (!_uiState.value.isDemoMode) {
+                        val newStatus = if (realFolders.isEmpty()) BackupStatus.INATTIVO else BackupStatus.IN_ATTESA
+                        val newNextEst = if (realFolders.isEmpty()) {
+                            "Non pianificato (Nessuna cartella configurata)"
+                        } else {
+                            "In attesa di pianificazione"
+                        }
+                        _uiState.update {
+                            it.copy(
+                                status = newStatus,
+                                lastBackupTimestamp = null,
+                                nextEstimatedBackupTime = newNextEst
+                            )
+                        }
+                    }
                 }
             }
 
@@ -180,6 +195,34 @@ class BackupViewModel(
                     _uiState.update { it.copy(driveSessionAuthState = effectiveState) }
                 }
             }
+
+            viewModelScope.launch {
+                driveAccountRepository.storageQuotaFlow.collect { realDriveQuota ->
+                    if (!_uiState.value.isDemoMode) {
+                        val uiQuota = if (realDriveQuota != null) {
+                            GoogleStorageQuota(
+                                totalBytes = realDriveQuota.limitBytes,
+                                usedBytes = realDriveQuota.usageBytes,
+                                driveUsedBytes = realDriveQuota.usageInDriveBytes,
+                                trashBytes = realDriveQuota.usageInDriveTrashBytes,
+                                isMock = false,
+                                isUnlimited = realDriveQuota.isUnlimited
+                            )
+                        } else {
+                            GoogleStorageQuota(
+                                totalBytes = null,
+                                usedBytes = null,
+                                appUsedBytes = null,
+                                driveUsedBytes = null,
+                                trashBytes = null,
+                                isMock = false,
+                                isUnlimited = false
+                            )
+                        }
+                        _uiState.update { it.copy(quota = uiQuota) }
+                    }
+                }
+            }
         }
     }
 
@@ -232,6 +275,9 @@ class BackupViewModel(
      * NOTA: Le impostazioni, le cartelle reali e le sessioni Room NON vengono toccate o cancellate.
      */
     fun toggleDemoMode(enableDemo: Boolean) {
+        simulationJob?.cancel()
+        simulationJob = null
+
         if (enableDemo) {
             _uiState.update {
                 it.copy(
@@ -239,6 +285,8 @@ class BackupViewModel(
                     status = BackupStatus.COMPLETATO,
                     lastBackupTimestamp = "5 Nov 2026, 09:15",
                     nextEstimatedBackupTime = "Domani, 09:15 (stimato WorkManager)",
+                    backupProgress = 0f,
+                    currentOperationMessage = null,
                     folders = MockDataProvider.demoFolders,
                     quota = MockDataProvider.demoQuota,
                     history = MockDataProvider.demoHistory,
@@ -248,14 +296,37 @@ class BackupViewModel(
         } else {
             // Passa alla modalità reale con i dati salvati in Room
             val currentReal = _realFolders.value
+            val realDriveQuota = driveAccountRepository?.storageQuotaFlow?.value
+            val realQuota = if (realDriveQuota != null) {
+                GoogleStorageQuota(
+                    totalBytes = realDriveQuota.limitBytes,
+                    usedBytes = realDriveQuota.usageBytes,
+                    driveUsedBytes = realDriveQuota.usageInDriveBytes,
+                    trashBytes = realDriveQuota.usageInDriveTrashBytes,
+                    isMock = false,
+                    isUnlimited = realDriveQuota.isUnlimited
+                )
+            } else {
+                GoogleStorageQuota(
+                    totalBytes = null,
+                    usedBytes = null,
+                    appUsedBytes = null,
+                    driveUsedBytes = null,
+                    trashBytes = null,
+                    isMock = false,
+                    isUnlimited = false
+                )
+            }
             _uiState.update {
                 it.copy(
                     isDemoMode = false,
-                    status = if (currentReal.isNotEmpty()) BackupStatus.COMPLETATO else BackupStatus.INATTIVO,
-                    lastBackupTimestamp = if (currentReal.isNotEmpty()) "Non ancora eseguito" else null,
+                    status = if (currentReal.isEmpty()) BackupStatus.INATTIVO else BackupStatus.IN_ATTESA,
+                    lastBackupTimestamp = null,
                     nextEstimatedBackupTime = if (currentReal.isNotEmpty()) "In attesa di pianificazione" else "Non pianificato (Nessuna cartella configurata)",
+                    backupProgress = 0f,
+                    currentOperationMessage = null,
                     folders = currentReal,
-                    quota = GoogleStorageQuota(usedBytes = 0L, isMock = true),
+                    quota = realQuota,
                     history = emptyList(),
                     logs = listOf(
                         BackupLog(
@@ -353,22 +424,25 @@ class BackupViewModel(
     }
 
     /**
-     * Imposta manualmente lo stato per testare visivamente tutti gli stati richiesti:
-     * (Inattivo, In attesa, In corso, Completato, Parziale, Errore)
+     * Imposta manualmente lo stato per testare visivamente tutti gli stati richiesti (solo in modalità Demo Mock).
      */
     fun setBackupStatus(status: BackupStatus) {
+        if (!_uiState.value.isDemoMode) return
         _uiState.update { it.copy(status = status) }
     }
 
     /**
-     * Simula il processo di backup (solo UI state chiaramente identificato come simulazione)
+     * Simula il processo di backup (disponibile esclusivamente in modalità Demo Mock).
      */
     fun startBackupSimulation() {
+        if (!_uiState.value.isDemoMode) return
         if (_uiState.value.status == BackupStatus.IN_CORSO) return
 
         simulationJob?.cancel()
         simulationJob = viewModelScope.launch {
+            if (!_uiState.value.isDemoMode) return@launch
             _uiState.update {
+                if (!it.isDemoMode) return@update it
                 it.copy(
                     status = BackupStatus.IN_CORSO,
                     backupProgress = 0.05f,
@@ -376,22 +450,27 @@ class BackupViewModel(
                 )
             }
             delay(800)
+            if (!_uiState.value.isDemoMode) return@launch
 
             _uiState.update {
+                if (!it.isDemoMode) return@update it
                 it.copy(
                     backupProgress = 0.35f,
                     currentOperationMessage = "SIMULAZIONE: Scansione ricorsiva cartelle e fingerprint SHA-256..."
                 )
             }
             delay(1000)
+            if (!_uiState.value.isDemoMode) return@launch
 
             _uiState.update {
+                if (!it.isDemoMode) return@update it
                 it.copy(
                     backupProgress = 0.75f,
                     currentOperationMessage = "SIMULAZIONE: Verifica quote e simulazione caricamento verso Drive..."
                 )
             }
             delay(1200)
+            if (!_uiState.value.isDemoMode) return@launch
 
             val nowFormatted = SimpleDateFormat("d MMM yyyy, HH:mm", Locale.ITALIAN).format(Date())
             val simulatedRun = BackupRun(
@@ -418,6 +497,7 @@ class BackupViewModel(
             )
 
             _uiState.update {
+                if (!it.isDemoMode) return@update it
                 it.copy(
                     backupProgress = 1.0f,
                     status = BackupStatus.COMPLETATO,
@@ -433,12 +513,15 @@ class BackupViewModel(
 
     fun cancelBackupSimulation() {
         simulationJob?.cancel()
-        _uiState.update {
-            it.copy(
-                status = BackupStatus.INATTIVO,
-                backupProgress = 0f,
-                currentOperationMessage = null
-            )
+        simulationJob = null
+        if (_uiState.value.isDemoMode) {
+            _uiState.update {
+                it.copy(
+                    status = BackupStatus.INATTIVO,
+                    backupProgress = 0f,
+                    currentOperationMessage = null
+                )
+            }
         }
     }
 
@@ -498,7 +581,18 @@ class BackupViewModel(
             lastScanned = null,
             isAccessible = true
         )
-        _uiState.update { it.copy(folders = it.folders + newFolder) }
+        _uiState.update { state ->
+            val updatedFolders = state.folders + newFolder
+            if (!state.isDemoMode) {
+                state.copy(
+                    folders = updatedFolders,
+                    status = if (state.status == BackupStatus.INATTIVO) BackupStatus.IN_ATTESA else state.status,
+                    nextEstimatedBackupTime = if (state.nextEstimatedBackupTime.startsWith("Non pianificato")) "In attesa di pianificazione" else state.nextEstimatedBackupTime
+                )
+            } else {
+                state.copy(folders = updatedFolders)
+            }
+        }
     }
 
     fun reauthorizeFolder(folderId: String, selectedUri: Uri) {

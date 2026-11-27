@@ -18,6 +18,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.androidbackup.app.data.model.*
+import java.util.Locale
 
 /**
  * Componenti riutilizzabili per la UI di Android Backup (Material 3)
@@ -68,7 +69,8 @@ fun BackupStatusCard(
     lastBackup: String?,
     nextBackup: String,
     onStatusSelect: (BackupStatus) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isDemoMode: Boolean = false
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
@@ -159,30 +161,45 @@ fun BackupStatusCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-            Text(
-                text = "Simula stato per test UI:",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                BackupStatus.values().forEach { st ->
-                    SuggestionChip(
-                        onClick = { onStatusSelect(st) },
-                        label = { Text(st.displayName, fontSize = 11.sp) },
-                        colors = SuggestionChipDefaults.suggestionChipColors(
-                            containerColor = if (status == st) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
-                        ),
-                        modifier = Modifier.weight(1f)
-                    )
+            if (isDemoMode) {
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = "Simula stato per test UI:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    BackupStatus.values().forEach { st ->
+                        SuggestionChip(
+                            onClick = { onStatusSelect(st) },
+                            label = { Text(st.displayName, fontSize = 11.sp) },
+                            colors = SuggestionChipDefaults.suggestionChipColors(
+                                containerColor = if (status == st) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+private fun formatByteSize(bytes: Long?): String {
+    if (bytes == null || bytes < 0L) return "Non disponibile"
+    val kb = bytes / 1024f
+    val mb = kb / 1024f
+    val gb = mb / 1024f
+    return when {
+        gb >= 1.0f -> "%.1f GB".format(Locale.ITALIAN, gb)
+        mb >= 1.0f -> "%.1f MB".format(Locale.ITALIAN, mb)
+        kb >= 1.0f -> "%.0f KB".format(Locale.ITALIAN, kb)
+        else -> "$bytes B"
     }
 }
 
@@ -234,43 +251,76 @@ fun GoogleStorageCard(
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            val usedGb = quota.usedBytes / (1024f * 1024f * 1024f)
-            val totalGb = quota.totalBytes / (1024f * 1024f * 1024f)
-            val percentage = (quota.usagePercentage).toInt()
-
-            LinearProgressIndicator(
-                progress = { quota.usagePercentage / 100f },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(12.dp)
-                    .clip(RoundedCornerShape(6.dp)),
-                color = if (percentage > 85) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.surface
-            )
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = "%.1f GB usati su %.0f GB (%d%%)".format(usedGb, totalGb, percentage),
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium
+            val progressPct = quota.usagePercentage
+            if (progressPct != null && quota.totalBytes != null && quota.totalBytes > 0L) {
+                LinearProgressIndicator(
+                    progress = { (progressPct / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(12.dp)
+                        .clip(RoundedCornerShape(6.dp)),
+                    color = if (progressPct > 85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surface
                 )
-                Text(
-                    text = "%.1f GB liberi".format((totalGb - usedGb).coerceAtLeast(0f)),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+
+            // Testo della quota complessiva
+            val mainQuotaText = when {
+                quota.isUnlimited -> {
+                    val usedStr = formatByteSize(quota.usedBytes)
+                    "Quota Google condivisa: $usedStr (Quota illimitata)"
+                }
+                quota.totalBytes != null && quota.usedBytes != null && progressPct != null -> {
+                    val usedStr = formatByteSize(quota.usedBytes)
+                    val totalStr = formatByteSize(quota.totalBytes)
+                    val pct = progressPct.toInt()
+                    "Quota Google condivisa: $usedStr usati su $totalStr ($pct%)"
+                }
+                quota.totalBytes != null && quota.usedBytes != null -> {
+                    val usedStr = formatByteSize(quota.usedBytes)
+                    val totalStr = formatByteSize(quota.totalBytes)
+                    "Quota Google condivisa: $usedStr usati su $totalStr"
+                }
+                quota.usedBytes != null -> {
+                    val usedStr = formatByteSize(quota.usedBytes)
+                    "Quota Google condivisa: $usedStr usati (Totale non disponibile)"
+                }
+                else -> {
+                    "Quota Google condivisa: Dati non disponibili"
+                }
             }
 
             Text(
-                text = "Quota complessiva condivisa (Drive, Gmail, Foto). I file di backup andranno in \"Android Backup\".",
+                text = mainQuotaText,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
+
+            if (quota.driveUsedBytes != null || quota.trashBytes != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "Google Drive: ${formatByteSize(quota.driveUsedBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "Cestino Drive: ${formatByteSize(quota.trashBytes)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = "Quota complessiva condivisa (Drive, Gmail, Foto).",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 4.dp)
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }

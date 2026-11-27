@@ -1,5 +1,6 @@
 package com.androidbackup.app.data.drive
 
+import com.androidbackup.app.data.model.DriveStorageQuota
 import com.androidbackup.app.data.model.DriveUserIdentity
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -86,10 +87,28 @@ class HttpDriveIdentityClient(
             val emailAddress = userObj.optNullableNonBlankString("emailAddress")
             val displayName = userObj.optNullableNonBlankString("displayName")
 
+            val quotaObj = root.optJSONObject("storageQuota")
+            val storageQuota = if (quotaObj != null) {
+                val hasLimitKey = quotaObj.has("limit")
+                val parsedLimit = quotaObj.optValidLong("limit")
+                val isUnlimited = !hasLimitKey
+
+                DriveStorageQuota(
+                    limitBytes = parsedLimit,
+                    usageBytes = quotaObj.optValidLong("usage"),
+                    usageInDriveBytes = quotaObj.optValidLong("usageInDrive"),
+                    usageInDriveTrashBytes = quotaObj.optValidLong("usageInDriveTrash"),
+                    isUnlimited = isUnlimited
+                )
+            } else {
+                null
+            }
+
             DriveUserIdentity(
                 permissionId = permissionId,
                 emailAddress = emailAddress,
-                displayName = displayName
+                displayName = displayName,
+                storageQuota = storageQuota
             )
         } catch (e: DriveIdentityException) {
             throw e
@@ -117,6 +136,23 @@ class HttpDriveIdentityClient(
         return value.trim().takeIf { it.isNotEmpty() }
     }
 
+    private fun JSONObject.optValidLong(key: String): Long? {
+        if (!has(key) || isNull(key)) return null
+        return when (val raw = opt(key)) {
+            is Number -> {
+                val str = raw.toString().trim()
+                val parsed = str.toLongOrNull()
+                if (parsed != null && parsed >= 0L && str == parsed.toString()) parsed else null
+            }
+            is String -> {
+                val str = raw.trim()
+                val parsed = str.toLongOrNull()
+                if (parsed != null && parsed >= 0L) parsed else null
+            }
+            else -> null
+        }
+    }
+
     private fun readBoundedUtf8(stream: InputStream): String {
         stream.use { input ->
             val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -135,7 +171,7 @@ class HttpDriveIdentityClient(
 
     companion object {
         const val DRIVE_ABOUT_USER_URL =
-            "https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,permissionId)"
+            "https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,permissionId),storageQuota(limit,usage,usageInDrive,usageInDriveTrash)"
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 15_000
         private const val MAX_RESPONSE_BYTES = 64 * 1024

@@ -85,28 +85,98 @@ fun HomeScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Avviso trasparente Mock UI
-            Surface(
-                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            // Banner informativo differenziato tra Demo Mock e Modalità Reale
+            if (uiState.isDemoMode) {
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(12.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Info,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onTertiaryContainer
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = "Fase 0: Scheletro e UI attiva. Nessun accesso reale ai file locali o chiamate a Google Drive.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onTertiaryContainer
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "Modalità Demo Mock attiva: Dati visivi simulati a scopo illustrativo.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
+                }
+            } else {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Info,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Text(
+                            text = "Modalità Reale attiva. Il caricamento automatico dei file su Google Drive sarà disponibile nelle prossime fasi (Fase 1C.2 / 1C.3). Attualmente sono attive la gestione cartelle, la scansione locale e l'autenticazione Google Drive.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                }
+            }
+
+            // Indicazione visiva distinta per la scansione locale delle cartelle (Fase 1B.2)
+            if (!uiState.isDemoMode && (uiState.isScanInProgress || uiState.isScanPaused)) {
+                Surface(
+                    color = if (uiState.isScanPaused) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (uiState.isScanInProgress) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Outlined.PauseCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = if (uiState.isScanInProgress) "Scansione locale in corso" else "Scansione locale in pausa",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (uiState.isScanPaused) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = "Indicizzazione locale file e metadati (nessun caricamento su Drive).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (uiState.isScanPaused) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
                 }
             }
 
@@ -117,37 +187,40 @@ fun HomeScreen(
                 operationMessage = uiState.currentOperationMessage,
                 lastBackup = uiState.lastBackupTimestamp,
                 nextBackup = uiState.nextEstimatedBackupTime,
-                onStatusSelect = { viewModel.setBackupStatus(it) }
+                onStatusSelect = { viewModel.setBackupStatus(it) },
+                isDemoMode = uiState.isDemoMode
             )
 
-            // Pulsante Principale "Esegui Backup Ora"
-            val isRunning = uiState.status == BackupStatus.IN_CORSO
-            Button(
-                onClick = {
-                    if (isRunning) {
-                        viewModel.cancelBackupSimulation()
-                    } else {
-                        viewModel.startBackupSimulation()
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(56.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
-                )
-            ) {
-                Icon(
-                    imageVector = if (isRunning) Icons.Filled.Stop else Icons.Filled.CloudUpload,
-                    contentDescription = null
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Text(
-                    text = if (isRunning) "Annulla Simulazione" else "Avvia Simulazione Backup",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
+            // Pulsante Simulazione Backup disponibile esclusivamente in modalità Demo Mock
+            if (uiState.isDemoMode) {
+                val isRunning = uiState.status == BackupStatus.IN_CORSO
+                Button(
+                    onClick = {
+                        if (isRunning) {
+                            viewModel.cancelBackupSimulation()
+                        } else {
+                            viewModel.startBackupSimulation()
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(56.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isRunning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
+                ) {
+                    Icon(
+                        imageVector = if (isRunning) Icons.Filled.Stop else Icons.Filled.CloudUpload,
+                        contentDescription = null
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = if (isRunning) "Annulla Simulazione" else "Avvia Simulazione Backup",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
 
             // Scheda Quota Google Drive

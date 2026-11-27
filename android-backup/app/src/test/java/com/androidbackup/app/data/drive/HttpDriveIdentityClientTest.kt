@@ -5,6 +5,7 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -275,5 +276,271 @@ class HttpDriveIdentityClientTest {
         } catch (_: DriveIdentityException.Unauthorized) {
             assertFalse(opened)
         }
+    }
+
+    @Test
+    fun fetchUserIdentity_200WithFullStorageQuota_parsesAllQuotaFields() = runTest {
+        val handle = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": {
+                    "permissionId": "perm-quota-full",
+                    "emailAddress": "quota@example.com",
+                    "displayName": "Quota User"
+                  },
+                  "storageQuota": {
+                    "limit": "16106127360",
+                    "usage": 8589934592,
+                    "usageInDrive": 2147483648,
+                    "usageInDriveTrash": 1073741824
+                  }
+                }
+            """.trimIndent()
+        )
+        val client = HttpDriveIdentityClient(
+            connectionFactory = { handle },
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+
+        val identity = client.fetchUserIdentity("secret-token")
+
+        assertEquals("perm-quota-full", identity.permissionId)
+        assertNotNull(identity.storageQuota)
+        assertFalse(identity.storageQuota!!.isUnlimited)
+        assertEquals(16106127360L, identity.storageQuota?.limitBytes)
+        assertEquals(8589934592L, identity.storageQuota?.usageBytes)
+        assertEquals(2147483648L, identity.storageQuota?.usageInDriveBytes)
+        assertEquals(1073741824L, identity.storageQuota?.usageInDriveTrashBytes)
+    }
+
+    @Test
+    fun fetchUserIdentity_200WithUnlimitedStorageQuota_parsesNullLimit() = runTest {
+        val handle = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": {
+                    "permissionId": "perm-unlimited",
+                    "emailAddress": "admin@enterprise.com"
+                  },
+                  "storageQuota": {
+                    "usage": 50000000000,
+                    "usageInDrive": 30000000000,
+                    "usageInDriveTrash": 0
+                  }
+                }
+            """.trimIndent()
+        )
+        val client = HttpDriveIdentityClient(
+            connectionFactory = { handle },
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+
+        val identity = client.fetchUserIdentity("valid-token")
+
+        assertEquals("perm-unlimited", identity.permissionId)
+        assertNotNull(identity.storageQuota)
+        assertTrue(identity.storageQuota!!.isUnlimited)
+        assertNull(identity.storageQuota?.limitBytes)
+        assertEquals(50000000000L, identity.storageQuota?.usageBytes)
+    }
+
+    @Test
+    fun fetchUserIdentity_200WithExplicitNullLimit_parsesNotUnlimitedAndNullLimit() = runTest {
+        val handle = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": {
+                    "permissionId": "perm-null-limit"
+                  },
+                  "storageQuota": {
+                    "limit": null,
+                    "usage": 8589934592,
+                    "usageInDrive": 2147483648,
+                    "usageInDriveTrash": 1073741824
+                  }
+                }
+            """.trimIndent()
+        )
+        val client = HttpDriveIdentityClient(
+            connectionFactory = { handle },
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+
+        val identity = client.fetchUserIdentity("valid-token")
+
+        assertEquals("perm-null-limit", identity.permissionId)
+        assertNotNull(identity.storageQuota)
+        assertFalse(identity.storageQuota!!.isUnlimited)
+        assertNull(identity.storageQuota?.limitBytes)
+        assertEquals(8589934592L, identity.storageQuota?.usageBytes)
+        assertEquals(2147483648L, identity.storageQuota?.usageInDriveBytes)
+        assertEquals(1073741824L, identity.storageQuota?.usageInDriveTrashBytes)
+    }
+
+    @Test
+    fun fetchUserIdentity_200WithInvalidLimitVariations_handlesSafelyAndPreservesUsage() = runTest {
+        // Negative limit
+        val handleNeg = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": { "permissionId": "perm-neg" },
+                  "storageQuota": {
+                    "limit": -100,
+                    "usage": 5000,
+                    "usageInDrive": 3000,
+                    "usageInDriveTrash": 1000
+                  }
+                }
+            """.trimIndent()
+        )
+        val clientNeg = HttpDriveIdentityClient({ handleNeg }, UnconfinedTestDispatcher(testScheduler))
+        val idNeg = clientNeg.fetchUserIdentity("valid-token")
+        assertNotNull(idNeg.storageQuota)
+        assertFalse(idNeg.storageQuota!!.isUnlimited)
+        assertNull(idNeg.storageQuota?.limitBytes)
+        assertEquals(5000L, idNeg.storageQuota?.usageBytes)
+        assertEquals(3000L, idNeg.storageQuota?.usageInDriveBytes)
+        assertEquals(1000L, idNeg.storageQuota?.usageInDriveTrashBytes)
+
+        // Decimal limit
+        val handleDec = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": { "permissionId": "perm-dec" },
+                  "storageQuota": {
+                    "limit": 12.34,
+                    "usage": 5000
+                  }
+                }
+            """.trimIndent()
+        )
+        val clientDec = HttpDriveIdentityClient({ handleDec }, UnconfinedTestDispatcher(testScheduler))
+        val idDec = clientDec.fetchUserIdentity("valid-token")
+        assertNotNull(idDec.storageQuota)
+        assertFalse(idDec.storageQuota!!.isUnlimited)
+        assertNull(idDec.storageQuota?.limitBytes)
+        assertEquals(5000L, idDec.storageQuota?.usageBytes)
+
+        // Non-numeric string limit
+        val handleStr = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": { "permissionId": "perm-str" },
+                  "storageQuota": {
+                    "limit": "invalid-number",
+                    "usage": 5000
+                  }
+                }
+            """.trimIndent()
+        )
+        val clientStr = HttpDriveIdentityClient({ handleStr }, UnconfinedTestDispatcher(testScheduler))
+        val idStr = clientStr.fetchUserIdentity("valid-token")
+        assertNotNull(idStr.storageQuota)
+        assertFalse(idStr.storageQuota!!.isUnlimited)
+        assertNull(idStr.storageQuota?.limitBytes)
+        assertEquals(5000L, idStr.storageQuota?.usageBytes)
+
+        // Overflow unquoted numeric limit
+        val handleOverflowNum = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": { "permissionId": "perm-overflow-num" },
+                  "storageQuota": {
+                    "limit": 9223372036854775808,
+                    "usage": 5000
+                  }
+                }
+            """.trimIndent()
+        )
+        val clientOverflowNum = HttpDriveIdentityClient({ handleOverflowNum }, UnconfinedTestDispatcher(testScheduler))
+        val idOverflowNum = clientOverflowNum.fetchUserIdentity("valid-token")
+        assertNotNull(idOverflowNum.storageQuota)
+        assertFalse(idOverflowNum.storageQuota!!.isUnlimited)
+        assertNull(idOverflowNum.storageQuota?.limitBytes)
+        assertEquals(5000L, idOverflowNum.storageQuota?.usageBytes)
+
+        // Overflow quoted string limit
+        val handleOverflowStr = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": { "permissionId": "perm-overflow-str" },
+                  "storageQuota": {
+                    "limit": "9223372036854775808",
+                    "usage": 5000
+                  }
+                }
+            """.trimIndent()
+        )
+        val clientOverflowStr = HttpDriveIdentityClient({ handleOverflowStr }, UnconfinedTestDispatcher(testScheduler))
+        val idOverflowStr = clientOverflowStr.fetchUserIdentity("valid-token")
+        assertNotNull(idOverflowStr.storageQuota)
+        assertFalse(idOverflowStr.storageQuota!!.isUnlimited)
+        assertNull(idOverflowStr.storageQuota?.limitBytes)
+        assertEquals(5000L, idOverflowStr.storageQuota?.usageBytes)
+    }
+
+    @Test
+    fun fetchUserIdentity_200WithoutStorageQuota_parsesNullStorageQuota() = runTest {
+        val handle = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": {
+                    "permissionId": "perm-no-quota"
+                  }
+                }
+            """.trimIndent()
+        )
+        val client = HttpDriveIdentityClient(
+            connectionFactory = { handle },
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+
+        val identity = client.fetchUserIdentity("valid-token")
+
+        assertEquals("perm-no-quota", identity.permissionId)
+        assertNull(identity.storageQuota)
+    }
+
+    @Test
+    fun fetchUserIdentity_200WithLongMaxValueAndOverflow_handlesSafelyWithoutSaturation() = runTest {
+        val handle = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "user": {
+                    "permissionId": "perm-edge-cases"
+                  },
+                  "storageQuota": {
+                    "limit": 9223372036854775807,
+                    "usage": 9223372036854775808,
+                    "usageInDrive": 12.34,
+                    "usageInDriveTrash": "9223372036854775808"
+                  }
+                }
+            """.trimIndent()
+        )
+        val client = HttpDriveIdentityClient(
+            connectionFactory = { handle },
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+
+        val identity = client.fetchUserIdentity("valid-token")
+
+        assertEquals("perm-edge-cases", identity.permissionId)
+        assertNotNull(identity.storageQuota)
+        assertFalse(identity.storageQuota!!.isUnlimited)
+        assertEquals(Long.MAX_VALUE, identity.storageQuota?.limitBytes)
+        assertNull(identity.storageQuota?.usageBytes)
+        assertNull(identity.storageQuota?.usageInDriveBytes)
+        assertNull(identity.storageQuota?.usageInDriveTrashBytes)
     }
 }

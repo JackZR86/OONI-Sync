@@ -57,12 +57,27 @@ data class LinkedDriveAccount(
 }
 
 /**
- * Identità dell'utente restituita da Drive API v3 `about.get?fields=user(displayName,emailAddress,permissionId)`.
+ * Quota reale restituita da Drive API v3 `about.get?fields=storageQuota(...)`.
+ * Tutti i campi sono espressi in byte.
+ * - [limitBytes]: limite numerico in byte, oppure null se illimitato o non disponibile.
+ * - [isUnlimited]: true se il campo `limit` era esplicitamente assente nella risposta Google.
+ */
+data class DriveStorageQuota(
+    val limitBytes: Long?,
+    val usageBytes: Long?,
+    val usageInDriveBytes: Long?,
+    val usageInDriveTrashBytes: Long?,
+    val isUnlimited: Boolean = false
+)
+
+/**
+ * Identità dell'utente e quota restituite da Drive API v3 `about.get`.
  */
 data class DriveUserIdentity(
     val permissionId: String,
     val emailAddress: String?,
-    val displayName: String?
+    val displayName: String?,
+    val storageQuota: DriveStorageQuota? = null
 )
 
 /**

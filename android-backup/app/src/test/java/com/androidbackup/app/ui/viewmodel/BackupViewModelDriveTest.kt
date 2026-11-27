@@ -18,12 +18,14 @@ import com.androidbackup.app.data.drive.DriveIdentityClient
 import com.androidbackup.app.data.drive.DriveIdentityException
 import com.androidbackup.app.data.drive.PlayServicesAvailabilityStatus
 import com.androidbackup.app.data.local.entity.LinkedDriveAccountEntity
+import com.androidbackup.app.data.model.BackupStatus
 import com.androidbackup.app.data.model.DriveAuthFlowPurpose
 import com.androidbackup.app.data.model.DriveAuthUiEvent
 import com.androidbackup.app.data.model.DriveOAuthConstants
 import com.androidbackup.app.data.model.DriveSessionAuthState
 import com.androidbackup.app.data.model.DriveUserIdentity
 import com.androidbackup.app.data.model.PersistedDriveCheckOutcome
+import com.androidbackup.app.data.model.Priority
 import com.androidbackup.app.data.repository.DriveAccountRepository
 import com.androidbackup.app.data.repository.SettingsRepository
 import com.androidbackup.app.testutils.FakeLinkedDriveAccountDao
@@ -614,5 +616,130 @@ class BackupViewModelDriveTest {
         assertNull(dao.getAccount())
         assertNull(vm.uiState.value.driveLocalCleanupFailedMessage)
         assertEquals(DriveSessionAuthState.NotLinked, vm.uiState.value.driveSessionAuthState)
+    }
+
+    @Test
+    fun realModeBackupStatus_noFoldersIsInactive_withFoldersIsWaiting_neverFakeCompleted() = runTest {
+        val io = UnconfinedTestDispatcher(testScheduler)
+        val dao = FakeLinkedDriveAccountDao(null)
+        val settingsRepo = SettingsRepository(FakeSettingsDao(), io)
+
+        val vm = BackupViewModel(
+            settingsRepository = settingsRepo,
+            driveAccountRepository = DriveAccountRepository(dao, FakeVmDriveAuthGateway(), FakeVmDriveIdentityClient(), io),
+            savedStateHandle = SavedStateHandle()
+        )
+        // In modalità demo lo stato predefinito è completato con dati mock
+        assertTrue(vm.uiState.value.isDemoMode)
+        assertEquals(BackupStatus.COMPLETATO, vm.uiState.value.status)
+        assertNotNull(vm.uiState.value.lastBackupTimestamp)
+
+        // Passaggio a modalità reale senza cartelle -> INATTIVO, lastBackupTimestamp = null
+        vm.toggleDemoMode(false)
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.isDemoMode)
+        assertEquals(BackupStatus.INATTIVO, vm.uiState.value.status)
+        assertNull(vm.uiState.value.lastBackupTimestamp)
+        assertEquals("Non pianificato (Nessuna cartella configurata)", vm.uiState.value.nextEstimatedBackupTime)
+        assertFalse(vm.uiState.value.quota.isMock)
+        assertNull(vm.uiState.value.quota.totalBytes)
+        assertNull(vm.uiState.value.quota.usedBytes)
+
+        // Aggiunta cartella demo in modalità reale -> IN_ATTESA (MAI COMPLETATO!)
+        vm.addFolder("Cartella Test", "content://test", Priority.NORMALE, false)
+        advanceUntilIdle()
+        assertEquals(BackupStatus.IN_ATTESA, vm.uiState.value.status)
+        assertNull(vm.uiState.value.lastBackupTimestamp)
+        assertEquals("In attesa di pianificazione", vm.uiState.value.nextEstimatedBackupTime)
+    }
+
+    @Test
+    fun realModeQuota_propagatesRealQuotaFromIdentityClient_andHandlesUnlimitedQuota() = runTest {
+        val io = UnconfinedTestDispatcher(testScheduler)
+        val dao = FakeLinkedDriveAccountDao(null)
+        val gateway = FakeVmDriveAuthGateway().apply {
+            interactiveQueue.addLast(DriveGatewayAuthResult.NeedsUserInteraction(createTestIntentSender(1)))
+            extractQueue.addLast(DriveGatewayAuthResult.Authorized("tok-quota", listOf(DriveOAuthConstants.DRIVE_FILE_SCOPE)))
+        }
+        val identityClient = FakeVmDriveIdentityClient().apply {
+            responses.addLast(
+                Result.success(
+                    DriveUserIdentity(
+                        permissionId = "perm-q",
+                        emailAddress = "q@example.com",
+                        displayName = "Quota Test User",
+                        storageQuota = com.androidbackup.app.data.model.DriveStorageQuota(
+                            limitBytes = null, // Quota illimitata
+                            usageBytes = 10L * 1024 * 1024 * 1024,
+                            usageInDriveBytes = 4L * 1024 * 1024 * 1024,
+                            usageInDriveTrashBytes = 500L * 1024 * 1024,
+                            isUnlimited = true
+                        )
+                    )
+                )
+            )
+        }
+        val vm = BackupViewModel(
+            settingsRepository = SettingsRepository(FakeSettingsDao(), io),
+            driveAccountRepository = DriveAccountRepository(dao, gateway, identityClient, io),
+            savedStateHandle = SavedStateHandle()
+        )
+        vm.toggleDemoMode(false)
+        advanceUntilIdle()
+
+        vm.connectDriveAccount()
+        advanceUntilIdle()
+        vm.onDriveAuthorizationActivityResult(Activity.RESULT_OK, Intent())
+        advanceUntilIdle()
+
+        val quota = vm.uiState.value.quota
+        assertFalse(quota.isMock)
+        assertTrue(quota.isUnlimited)
+        assertNull(quota.totalBytes)
+        assertEquals(10L * 1024 * 1024 * 1024, quota.usedBytes)
+        assertEquals(4L * 1024 * 1024 * 1024, quota.driveUsedBytes)
+        assertEquals(500L * 1024 * 1024, quota.trashBytes)
+        assertNull(quota.usagePercentage)
+    }
+
+    @Test
+    fun togglingDemoModeFalseDuringActiveSimulation_cancelsSimulationAndNeverEmitsSimulatedCompletionInRealMode() = runTest {
+        val io = UnconfinedTestDispatcher(testScheduler)
+        val dao = FakeLinkedDriveAccountDao(null)
+        val settingsRepo = SettingsRepository(FakeSettingsDao(), io)
+
+        val vm = BackupViewModel(
+            settingsRepository = settingsRepo,
+            driveAccountRepository = DriveAccountRepository(dao, FakeVmDriveAuthGateway(), FakeVmDriveIdentityClient(), io),
+            savedStateHandle = SavedStateHandle()
+        )
+        assertTrue(vm.uiState.value.isDemoMode)
+
+        // Avvio simulazione in modalità demo
+        vm.startBackupSimulation()
+        runCurrent()
+        assertEquals(BackupStatus.IN_CORSO, vm.uiState.value.status)
+        assertTrue(vm.uiState.value.backupProgress > 0f)
+        assertNotNull(vm.uiState.value.currentOperationMessage)
+
+        // Durante la simulazione attiva, l'utente passa alla modalità reale
+        vm.toggleDemoMode(false)
+        advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.isDemoMode)
+        assertEquals(BackupStatus.INATTIVO, vm.uiState.value.status)
+        assertEquals(0f, vm.uiState.value.backupProgress)
+        assertNull(vm.uiState.value.currentOperationMessage)
+        assertNull(vm.uiState.value.lastBackupTimestamp)
+        assertEquals(0, vm.uiState.value.history.size)
+        assertEquals(1, vm.uiState.value.logs.size)
+        assertEquals("REAL_MODE_ACTIVE", vm.uiState.value.logs.first().technicalCode)
+
+        // setBackupStatus e startBackupSimulation non hanno effetto in modalità reale
+        vm.setBackupStatus(BackupStatus.COMPLETATO)
+        assertEquals(BackupStatus.INATTIVO, vm.uiState.value.status)
+
+        vm.startBackupSimulation()
+        assertEquals(BackupStatus.INATTIVO, vm.uiState.value.status)
     }
 }
