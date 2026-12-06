@@ -73,6 +73,7 @@ import java.util.Locale
 fun DriveAccountCard(
     isDemoMode: Boolean,
     authState: DriveSessionAuthState,
+    rootFolderState: com.androidbackup.app.data.drive.DriveRootFolderState = com.androidbackup.app.data.drive.DriveRootFolderState.NotChecked,
     feedbackMessage: String?,
     errorMessage: String?,
     remoteRevokeFailedMessage: String?,
@@ -83,6 +84,7 @@ fun DriveAccountCard(
     onDisconnectWithRemoteRevoke: () -> Unit,
     onConfirmLocalOnlyDisconnect: () -> Unit,
     onDebugSilentTokenCheck: () -> Unit,
+    onCheckOrCreateRootFolder: () -> Unit = {},
     onDismissMessages: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -602,6 +604,14 @@ fun DriveAccountCard(
                             Text("Debug: Verifica token silenzioso (no UI)")
                         }
                     }
+
+                    // Sezione dedicata alla cartella radice OONI-Sync (Fase 1C.2)
+                    Spacer(modifier = Modifier.height(12.dp))
+                    DriveRootFolderSection(
+                        rootFolderState = rootFolderState,
+                        isBusy = isBusy,
+                        onCheckOrCreateRootFolder = onCheckOrCreateRootFolder
+                    )
                 }
             }
         }
@@ -861,5 +871,212 @@ private fun formatTimestamp(epochMillis: Long): String {
         SimpleDateFormat("d MMM yyyy, HH:mm", Locale.ITALIAN).format(Date(epochMillis))
     } catch (_: Exception) {
         epochMillis.toString()
+    }
+}
+
+@Composable
+private fun DriveRootFolderSection(
+    rootFolderState: com.androidbackup.app.data.drive.DriveRootFolderState,
+    isBusy: Boolean,
+    onCheckOrCreateRootFolder: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Cartella Radice Backup (Drive)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                Button(
+                    onClick = onCheckOrCreateRootFolder,
+                    enabled = !isBusy && rootFolderState !is com.androidbackup.app.data.drive.DriveRootFolderState.Checking && rootFolderState !is com.androidbackup.app.data.drive.DriveRootFolderState.Creating
+                ) {
+                    Text("Verifica o Crea Cartella")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            when (rootFolderState) {
+                com.androidbackup.app.data.drive.DriveRootFolderState.NotChecked -> {
+                    Text(
+                        text = "Cartella radice 'OONI-Sync' non ancora verificata nella sessione corrente.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                com.androidbackup.app.data.drive.DriveRootFolderState.Checking -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Ricerca della cartella OONI-Sync su Google Drive in corso...",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                com.androidbackup.app.data.drive.DriveRootFolderState.Creating -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Nessuna cartella trovata. Creazione cartella 'OONI-Sync' in corso...",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+
+                is com.androidbackup.app.data.drive.DriveRootFolderState.Ready -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            Text(
+                                text = "✓ Cartella radice attiva: ${rootFolderState.folder.name}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = "ID Google Drive: ${rootFolderState.folder.id}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
+
+                is com.androidbackup.app.data.drive.DriveRootFolderState.Created -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            Text(
+                                text = "✓ Cartella radice creata con successo: ${rootFolderState.folder.name}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                            Text(
+                                text = "ID Google Drive: ${rootFolderState.folder.id}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
+                }
+
+                is com.androidbackup.app.data.drive.DriveRootFolderState.InTrash -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            Text(
+                                text = "⚠ Attenzione: La cartella 'OONI-Sync' si trova nel Cestino di Google Drive.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "Ripristina la cartella o svuota il cestino su Google Drive per proseguire.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+
+                is com.androidbackup.app.data.drive.DriveRootFolderState.Conflict -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            Text(
+                                text = "⚠ Conflitto cartelle (${rootFolderState.folders.size} cartelle trovate)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "Sono state rilevate più cartelle con il contrassegno dell'app. Risolvi il conflitto su Google Drive prima di proseguire.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+
+                is com.androidbackup.app.data.drive.DriveRootFolderState.UncertainCreation -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp)) {
+                            Text(
+                                text = "Esito creazione incerto",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Text(
+                                text = rootFolderState.reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                    }
+                }
+
+                is com.androidbackup.app.data.drive.DriveRootFolderState.RequiresVerification -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = rootFolderState.reason,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(8.dp)
+                        )
+                    }
+                }
+
+                is com.androidbackup.app.data.drive.DriveRootFolderState.Error -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = rootFolderState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(8.dp)
+                        )
+                    }
+                }
+            }
+        }
     }
 }

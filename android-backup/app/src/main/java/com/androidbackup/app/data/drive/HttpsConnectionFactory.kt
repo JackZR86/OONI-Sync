@@ -15,6 +15,9 @@ interface HttpConnectionHandle {
     fun setReadTimeout(timeoutMs: Int)
     fun setUseCaches(useCaches: Boolean)
     fun setRequestProperty(key: String, value: String)
+    fun setDoOutput(doOutput: Boolean)
+    @Throws(IOException::class)
+    fun getOutputStream(): java.io.OutputStream
     @Throws(IOException::class)
     fun getResponseCode(): Int
     @Throws(IOException::class)
@@ -63,6 +66,12 @@ class DefaultHttpsConnectionFactory : HttpsConnectionFactory {
             override fun setRequestProperty(key: String, value: String) {
                 connection.setRequestProperty(key, value)
             }
+
+            override fun setDoOutput(doOutput: Boolean) {
+                connection.doOutput = doOutput
+            }
+
+            override fun getOutputStream(): java.io.OutputStream = connection.outputStream
 
             override fun getResponseCode(): Int = connection.responseCode
 

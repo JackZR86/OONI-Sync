@@ -37,6 +37,9 @@ class HttpDriveIdentityClientTest {
         val requestHeaders = mutableMapOf<String, String>()
         var disconnected: Boolean = false
 
+        var doOutputFlag: Boolean = false
+        val capturedOutputStream = java.io.ByteArrayOutputStream()
+
         override fun setRequestMethod(method: String) {
             requestedMethod = method
         }
@@ -56,6 +59,12 @@ class HttpDriveIdentityClientTest {
         override fun setRequestProperty(key: String, value: String) {
             requestHeaders[key] = value
         }
+
+        override fun setDoOutput(doOutput: Boolean) {
+            doOutputFlag = doOutput
+        }
+
+        override fun getOutputStream(): java.io.OutputStream = capturedOutputStream
 
         override fun getResponseCode(): Int {
             exceptionOnResponseCode?.let { throw it }

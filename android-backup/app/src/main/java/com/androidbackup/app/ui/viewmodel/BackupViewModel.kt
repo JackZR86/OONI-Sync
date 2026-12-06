@@ -63,8 +63,9 @@ data class BackupUiState(
     val isScanInProgress: Boolean = false,
     val isScanPaused: Boolean = false,
 
-    // Identità e autorizzazione Google Drive (Fase 1C.1)
+    // Identità e autorizzazione Google Drive (Fase 1C.1 & 1C.2)
     val driveSessionAuthState: DriveSessionAuthState = DriveSessionAuthState.Initializing,
+    val driveRootFolderState: com.androidbackup.app.data.drive.DriveRootFolderState = com.androidbackup.app.data.drive.DriveRootFolderState.NotChecked,
     val driveFeedbackMessage: String? = null,
     val driveErrorMessage: String? = null,
     val driveRemoteRevokeFailedMessage: String? = null,
@@ -221,6 +222,12 @@ class BackupViewModel(
                         }
                         _uiState.update { it.copy(quota = uiQuota) }
                     }
+                }
+            }
+
+            viewModelScope.launch {
+                driveAccountRepository.rootFolderStateFlow.collect { folderState ->
+                    _uiState.update { it.copy(driveRootFolderState = folderState) }
                 }
             }
         }
@@ -1173,6 +1180,24 @@ class BackupViewModel(
             } finally {
                 isDriveOperationDispatching = false
             }
+        }
+    }
+
+    /**
+     * Avvia l'individuazione o la creazione esplicita della cartella radice OONI-Sync su Google Drive (Fase 1C.2).
+     */
+    fun checkOrCreateDriveRootFolder() {
+        if (_uiState.value.isDemoMode) return
+        val repo = driveAccountRepository ?: return
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    driveFeedbackMessage = null,
+                    driveErrorMessage = null
+                )
+            }
+            repo.ensureRootBackupFolder()
         }
     }
 

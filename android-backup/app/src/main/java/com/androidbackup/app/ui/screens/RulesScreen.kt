@@ -90,10 +90,11 @@ fun RulesScreen(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Sezione 0: Account Google Drive (Fase 1C.1)
+            // Sezione 0: Account Google Drive (Fase 1C.1 & 1C.2)
             DriveAccountCard(
                 isDemoMode = uiState.isDemoMode,
                 authState = uiState.driveSessionAuthState,
+                rootFolderState = uiState.driveRootFolderState,
                 feedbackMessage = uiState.driveFeedbackMessage,
                 errorMessage = uiState.driveErrorMessage,
                 remoteRevokeFailedMessage = uiState.driveRemoteRevokeFailedMessage,
@@ -104,6 +105,7 @@ fun RulesScreen(
                 onDisconnectWithRemoteRevoke = { viewModel.disconnectDriveAccountWithRemoteRevoke() },
                 onConfirmLocalOnlyDisconnect = { viewModel.confirmLocalOnlyDriveDisconnect() },
                 onDebugSilentTokenCheck = { viewModel.runDebugSilentDriveTokenCheck() },
+                onCheckOrCreateRootFolder = { viewModel.checkOrCreateDriveRootFolder() },
                 onDismissMessages = { viewModel.clearDriveMessages() }
             )
 

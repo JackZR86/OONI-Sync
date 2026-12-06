@@ -1,10 +1,15 @@
 package com.androidbackup.app.data.repository
 
 import com.androidbackup.app.data.drive.DriveAuthGateway
+import com.androidbackup.app.data.drive.DriveFolderClient
+import com.androidbackup.app.data.drive.DriveFolderException
+import com.androidbackup.app.data.drive.DriveFolderMetadata
 import com.androidbackup.app.data.drive.DriveGatewayAuthResult
 import com.androidbackup.app.data.drive.DriveGatewayRevokeResult
 import com.androidbackup.app.data.drive.DriveIdentityClient
 import com.androidbackup.app.data.drive.DriveIdentityException
+import com.androidbackup.app.data.drive.DriveRootFolderState
+import com.androidbackup.app.data.drive.HttpDriveFolderClient
 import com.androidbackup.app.data.local.dao.LinkedDriveAccountDao
 import com.androidbackup.app.data.local.entity.LinkedDriveAccountEntity
 import com.androidbackup.app.data.model.DebugSilentTokenCheckOutcome
@@ -59,13 +64,14 @@ sealed interface DriveAuthStepOutcome {
 
 /**
  * Repository responsabile dell'associazione locale dell'account Google Drive,
- * della verifica dell'identità (`drive/v3/about`), del cambio account atomico e della revoca.
+ * della verifica dell'identità (`drive/v3/about`), del cambio account atomico, della revoca e della cartella radice OONI-Sync.
  */
 class DriveAccountRepository(
     private val linkedDriveAccountDao: LinkedDriveAccountDao,
     private val authGateway: DriveAuthGateway,
     private val identityClient: DriveIdentityClient,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val folderClient: DriveFolderClient = HttpDriveFolderClient(),
     private val nowProvider: () -> Long = { System.currentTimeMillis() }
 ) {
     private sealed interface RuntimeAuthOverlay {
@@ -83,6 +89,9 @@ class DriveAccountRepository(
 
     private val _storageQuota = MutableStateFlow<DriveStorageQuota?>(null)
     val storageQuotaFlow: StateFlow<DriveStorageQuota?> = _storageQuota.asStateFlow()
+
+    private val _rootFolderState = MutableStateFlow<DriveRootFolderState>(DriveRootFolderState.NotChecked)
+    val rootFolderStateFlow: StateFlow<DriveRootFolderState> = _rootFolderState.asStateFlow()
 
     val linkedAccountFlow: Flow<LinkedDriveAccount?> = linkedDriveAccountDao
         .observeAccount()
@@ -563,6 +572,7 @@ class DriveAccountRepository(
                     linkedDriveAccountDao.upsertAccount(LinkedDriveAccountEntity.fromDomainModel(savedAccount))
                 } else {
                     linkedDriveAccountDao.replaceAccount(LinkedDriveAccountEntity.fromDomainModel(savedAccount))
+                    _rootFolderState.value = DriveRootFolderState.NotChecked
                 }
                 _runtimeOverlay.value = RuntimeAuthOverlay.VerifiedInSession(identity.permissionId, now)
                 _storageQuota.value = identity.storageQuota
@@ -587,6 +597,7 @@ class DriveAccountRepository(
             DriveAuthFlowPurpose.INITIAL_LINK -> {
                 _runtimeOverlay.value = RuntimeAuthOverlay.UnverifiedInSession
                 _storageQuota.value = null
+                _rootFolderState.value = DriveRootFolderState.NotChecked
             }
 
             DriveAuthFlowPurpose.SWITCH_ACCOUNT -> {
@@ -818,6 +829,7 @@ class DriveAccountRepository(
                     DriveGatewayRevokeResult.Succeeded -> {
                         remoteRevokeSucceeded = true
                         _storageQuota.value = null
+                        _rootFolderState.value = DriveRootFolderState.NotChecked
                         val localCleanupError = withContext(NonCancellable) {
                             try {
                                 linkedDriveAccountDao.deleteAll()
@@ -912,7 +924,368 @@ class DriveAccountRepository(
             linkedDriveAccountDao.deleteAll()
             _runtimeOverlay.value = RuntimeAuthOverlay.UnverifiedInSession
             _storageQuota.value = null
+            _rootFolderState.value = DriveRootFolderState.NotChecked
             DriveDisconnectOutcome.LocalUnlinkOnly
+        }
+    }
+
+    /**
+     * Esegue la ricerca o la creazione condizionale della cartella radice OONI-Sync su Google Drive.
+     * Sincronizzato sotto [operationMutex] con budget unico per HTTP 401 e flag per esito POST incerto.
+     */
+    suspend fun ensureRootBackupFolder(): DriveRootFolderState = withContext(ioDispatcher) {
+        operationMutex.withLock {
+            val account = linkedDriveAccountDao.getAccount()?.toDomainModel()
+            val overlay = _runtimeOverlay.value
+
+            if (isBusyOverlay(overlay)) {
+                val err = DriveRootFolderState.Error("Un'altra operazione di autenticazione o disconnessione è in corso.")
+                _rootFolderState.value = err
+                return@withContext err
+            }
+
+            if (account == null || overlay !is RuntimeAuthOverlay.VerifiedInSession || overlay.permissionId != account.permissionId) {
+                val req = DriveRootFolderState.RequiresVerification("L'account Google Drive non è verificato nella sessione corrente.")
+                _rootFolderState.value = req
+                return@withContext req
+            }
+
+            var silentRenewsUsed = 0
+
+            _rootFolderState.value = DriveRootFolderState.Checking
+
+            try {
+                // 1. Token silenzioso iniziale
+                var tokenResult = authGateway.authorizeSilentNoUi(account.emailAddress)
+                if (tokenResult is DriveGatewayAuthResult.NeedsUserInteraction ||
+                    (tokenResult is DriveGatewayAuthResult.Failed && tokenResult.requiresUserInteraction)
+                ) {
+                    val msg = "Intervento utente richiesto per rinnovare l'autorizzazione Google Drive."
+                    markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                    val req = DriveRootFolderState.RequiresVerification(msg)
+                    _rootFolderState.value = req
+                    return@withContext req
+                }
+
+                if (tokenResult !is DriveGatewayAuthResult.Authorized) {
+                    val msg = (tokenResult as? DriveGatewayAuthResult.Failed)?.message ?: "Impossibile ottenere il token di accesso Google Drive."
+                    val err = DriveRootFolderState.Error(msg)
+                    _rootFolderState.value = err
+                    return@withContext err
+                }
+
+                var activeToken = (tokenResult as DriveGatewayAuthResult.Authorized).accessToken
+                if (!tokenResult.grantedScopes.contains(DriveOAuthConstants.DRIVE_FILE_SCOPE)) {
+                    val msg = "Permesso Google Drive (drive.file) non concesso."
+                    markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                    val req = DriveRootFolderState.RequiresVerification(msg)
+                    _rootFolderState.value = req
+                    return@withContext req
+                }
+
+                // 2. Verifica d'identità iniziale
+                try {
+                    val identity = identityClient.fetchUserIdentity(activeToken)
+                    if (identity.permissionId != account.permissionId) {
+                        val err = DriveRootFolderState.Error("Mismatch identità: l'account verificato non coincide con quello in Room.")
+                        _rootFolderState.value = err
+                        return@withContext err
+                    }
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: DriveIdentityException.Unauthorized) {
+                    if (silentRenewsUsed >= 1) {
+                        val msg = "Token rifiutato (HTTP 401) dopo il rinnovo."
+                        markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                        val req = DriveRootFolderState.RequiresVerification(msg)
+                        _rootFolderState.value = req
+                        return@withContext req
+                    }
+                    silentRenewsUsed++
+                    authGateway.clearToken(activeToken)
+                    val retryAuth = authGateway.authorizeSilentNoUi(account.emailAddress)
+                    if (retryAuth !is DriveGatewayAuthResult.Authorized || !retryAuth.grantedScopes.contains(DriveOAuthConstants.DRIVE_FILE_SCOPE)) {
+                        val msg = "Rinnovo silenzioso token non riuscito."
+                        markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                        val req = DriveRootFolderState.RequiresVerification(msg)
+                        _rootFolderState.value = req
+                        return@withContext req
+                    }
+                    activeToken = retryAuth.accessToken
+                    try {
+                        val retryIdentity = identityClient.fetchUserIdentity(activeToken)
+                        if (retryIdentity.permissionId != account.permissionId) {
+                            val err = DriveRootFolderState.Error("Mismatch identità dopo rinnovo token.")
+                            _rootFolderState.value = err
+                            return@withContext err
+                        }
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: DriveIdentityException.Unauthorized) {
+                        val msg = "Token rifiutato (HTTP 401) durante la verifica d'identità dopo il rinnovo dell'autorizzazione."
+                        markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                        val req = DriveRootFolderState.RequiresVerification(msg)
+                        _rootFolderState.value = req
+                        return@withContext req
+                    }
+                }
+
+                // 3. Ricerca iniziale
+                var matches: List<DriveFolderMetadata>? = null
+                try {
+                    matches = folderClient.listRootFolderMatches(activeToken)
+                } catch (c: CancellationException) {
+                    throw c
+                } catch (_: DriveFolderException.Unauthorized) {
+                    if (silentRenewsUsed >= 1) {
+                        val msg = "Token rifiutato (HTTP 401) durante la ricerca della cartella."
+                        markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                        val req = DriveRootFolderState.RequiresVerification(msg)
+                        _rootFolderState.value = req
+                        return@withContext req
+                    }
+                    silentRenewsUsed++
+                    authGateway.clearToken(activeToken)
+                    val retryAuth = authGateway.authorizeSilentNoUi(account.emailAddress)
+                    if (retryAuth !is DriveGatewayAuthResult.Authorized || !retryAuth.grantedScopes.contains(DriveOAuthConstants.DRIVE_FILE_SCOPE)) {
+                        val msg = "Rinnovo silenzioso token non riuscito."
+                        markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                        val req = DriveRootFolderState.RequiresVerification(msg)
+                        _rootFolderState.value = req
+                        return@withContext req
+                    }
+                    activeToken = retryAuth.accessToken
+                    try {
+                        val retryIdentity = identityClient.fetchUserIdentity(activeToken)
+                        if (retryIdentity.permissionId != account.permissionId) {
+                            val err = DriveRootFolderState.Error("Mismatch identità dopo rinnovo token.")
+                            _rootFolderState.value = err
+                            return@withContext err
+                        }
+                        matches = folderClient.listRootFolderMatches(activeToken)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (_: DriveIdentityException.Unauthorized) {
+                        val msg = "Token rifiutato (HTTP 401) durante la verifica d'identità dopo il rinnovo della ricerca."
+                        markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                        val req = DriveRootFolderState.RequiresVerification(msg)
+                        _rootFolderState.value = req
+                        return@withContext req
+                    } catch (_: DriveFolderException.Unauthorized) {
+                        val msg = "Token rifiutato (HTTP 401) durante la ricerca ripetuta della cartella."
+                        markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                        val req = DriveRootFolderState.RequiresVerification(msg)
+                        _rootFolderState.value = req
+                        return@withContext req
+                    }
+                }
+
+                // 4. Valutazione corrispondenze ed eventuale creazione
+                val finalOutcome = processFolderMatchesOrCreateLocked(
+                    initialMatches = matches!!,
+                    accessToken = activeToken,
+                    account = account,
+                    silentRenewsUsed = silentRenewsUsed
+                )
+
+                _rootFolderState.value = finalOutcome
+                finalOutcome
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: DriveFolderException) {
+                val errState = DriveRootFolderState.Error(e.message ?: "Errore durante l'operazione sulla cartella Drive.")
+                _rootFolderState.value = errState
+                errState
+            } catch (e: DriveIdentityException) {
+                val errState = DriveRootFolderState.Error(e.message ?: "Errore durante la verifica dell'account Google Drive.")
+                _rootFolderState.value = errState
+                errState
+            }
+        }
+    }
+
+    private suspend fun processFolderMatchesOrCreateLocked(
+        initialMatches: List<DriveFolderMetadata>,
+        accessToken: String,
+        account: LinkedDriveAccount,
+        silentRenewsUsed: Int
+    ): DriveRootFolderState {
+        var currentToken = accessToken
+        var currentRenews = silentRenewsUsed
+
+        val totalCount = initialMatches.size
+        val activeFolders = initialMatches.filter { !it.trashed }
+        val trashedFolders = initialMatches.filter { it.trashed }
+
+        if (totalCount == 1 && activeFolders.size == 1) {
+            return DriveRootFolderState.Ready(activeFolders.first())
+        }
+        if (totalCount == 1 && trashedFolders.size == 1) {
+            return DriveRootFolderState.InTrash(trashedFolders.first())
+        }
+        if (totalCount > 1) {
+            return DriveRootFolderState.Conflict(initialMatches)
+        }
+
+        // totalCount == 0: Procede alla POST di creazione
+        _rootFolderState.value = DriveRootFolderState.Creating
+
+        try {
+            val createdFolder = folderClient.createRootFolder(currentToken)
+            return DriveRootFolderState.Created(createdFolder)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: DriveFolderException.Unauthorized) {
+            // Caso A: HTTP 401 esplicito sulla POST
+            if (currentRenews >= 1) {
+                val msg = "Token rifiutato (HTTP 401) durante la creazione della cartella."
+                markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                return DriveRootFolderState.RequiresVerification(msg)
+            }
+            currentRenews++
+            authGateway.clearToken(currentToken)
+            val retryAuth = authGateway.authorizeSilentNoUi(account.emailAddress)
+            if (retryAuth !is DriveGatewayAuthResult.Authorized || !retryAuth.grantedScopes.contains(DriveOAuthConstants.DRIVE_FILE_SCOPE)) {
+                val msg = "Rinnovo silenzioso token non riuscito."
+                markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                return DriveRootFolderState.RequiresVerification(msg)
+            }
+            currentToken = retryAuth.accessToken
+            try {
+                val retryIdentity = identityClient.fetchUserIdentity(currentToken)
+                if (retryIdentity.permissionId != account.permissionId) {
+                    return DriveRootFolderState.Error("Mismatch identità dopo rinnovo token.")
+                }
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: DriveIdentityException.Unauthorized) {
+                val msg = "Token rifiutato (HTTP 401) durante la verifica d'identità dopo il rinnovo della POST."
+                markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                return DriveRootFolderState.RequiresVerification(msg)
+            }
+
+            // Ripete la sequenza partendo dalla ricerca completa
+            val retryMatches = try {
+                folderClient.listRootFolderMatches(currentToken)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: DriveFolderException.Unauthorized) {
+                val msg = "Token rifiutato (HTTP 401) durante la ricerca della cartella dopo il rinnovo della POST."
+                markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                return DriveRootFolderState.RequiresVerification(msg)
+            }
+            val retryTotal = retryMatches.size
+            val retryActive = retryMatches.filter { !it.trashed }
+            val retryTrashed = retryMatches.filter { it.trashed }
+
+            if (retryTotal == 1 && retryActive.size == 1) {
+                return DriveRootFolderState.Ready(retryActive.first())
+            }
+            if (retryTotal == 1 && retryTrashed.size == 1) {
+                return DriveRootFolderState.InTrash(retryTrashed.first())
+            }
+            if (retryTotal > 1) {
+                return DriveRootFolderState.Conflict(retryMatches)
+            }
+
+            // Se la ricerca restituisce 0 cartelle, esegue la POST di ripetizione
+            try {
+                val createdFolderRepeated = folderClient.createRootFolder(currentToken)
+                return DriveRootFolderState.Created(createdFolderRepeated)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: DriveFolderException.Unauthorized) {
+                val msg = "Token rifiutato (HTTP 401) sulla seconda POST (budget di rinnovo esaurito)."
+                markSilentReauthRequiredLocked(account, nowProvider(), msg)
+                return DriveRootFolderState.RequiresVerification(msg)
+            } catch (e: DriveFolderException.Forbidden) {
+                return DriveRootFolderState.Error(e.message ?: "Accesso alla cartella Google Drive negato (HTTP 403).")
+            } catch (e: DriveFolderException.HttpError) {
+                if (e.statusCode in 400..499) {
+                    return DriveRootFolderState.Error(e.message ?: "Errore client HTTP ${e.statusCode}.")
+                }
+                return reconcileUncertainPostLocked(currentToken, account, currentRenews, e.message ?: "Errore HTTP ${e.statusCode}.")
+            } catch (e: Exception) {
+                return reconcileUncertainPostLocked(currentToken, account, currentRenews, e.message ?: "Esito incerto sulla seconda POST.")
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: DriveFolderException.Forbidden) {
+            return DriveRootFolderState.Error(e.message ?: "Accesso alla cartella Google Drive negato (HTTP 403).")
+        } catch (e: DriveFolderException.HttpError) {
+            if (e.statusCode in 400..499) {
+                return DriveRootFolderState.Error(e.message ?: "Errore client HTTP ${e.statusCode}.")
+            }
+            return reconcileUncertainPostLocked(currentToken, account, currentRenews, e.message ?: "Errore HTTP ${e.statusCode}.")
+        } catch (e: Exception) {
+            // Caso B: Esito incerto della POST (Timeout, IOException, HTTP 5xx, risposte 2xx malformate)
+            val reasonMsg = e.message ?: "Esito creazione incerto a causa di un errore di rete o di risposta."
+            return reconcileUncertainPostLocked(
+                accessToken = currentToken,
+                account = account,
+                silentRenewsUsed = currentRenews,
+                fallbackReason = reasonMsg
+            )
+        }
+    }
+
+    private suspend fun reconcileUncertainPostLocked(
+        accessToken: String,
+        account: LinkedDriveAccount,
+        silentRenewsUsed: Int,
+        fallbackReason: String
+    ): DriveRootFolderState {
+        var currentToken = accessToken
+        var currentRenews = silentRenewsUsed
+
+        return try {
+            val recMatches = folderClient.listRootFolderMatches(currentToken)
+            evaluateReconciliationMatches(recMatches, fallbackReason)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: DriveFolderException.Unauthorized) {
+            if (currentRenews >= 1) {
+                return DriveRootFolderState.UncertainCreation(fallbackReason)
+            }
+            currentRenews++
+            authGateway.clearToken(currentToken)
+            val retryAuth = authGateway.authorizeSilentNoUi(account.emailAddress)
+            if (retryAuth !is DriveGatewayAuthResult.Authorized || !retryAuth.grantedScopes.contains(DriveOAuthConstants.DRIVE_FILE_SCOPE)) {
+                return DriveRootFolderState.UncertainCreation(fallbackReason)
+            }
+            currentToken = retryAuth.accessToken
+            try {
+                val retryIdentity = identityClient.fetchUserIdentity(currentToken)
+                if (retryIdentity.permissionId != account.permissionId) {
+                    return DriveRootFolderState.UncertainCreation(fallbackReason)
+                }
+                val retryRecMatches = folderClient.listRootFolderMatches(currentToken)
+                evaluateReconciliationMatches(retryRecMatches, fallbackReason)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                DriveRootFolderState.UncertainCreation(fallbackReason)
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Exception) {
+            DriveRootFolderState.UncertainCreation(fallbackReason)
+        }
+    }
+
+    private fun evaluateReconciliationMatches(
+        matches: List<DriveFolderMetadata>,
+        fallbackReason: String
+    ): DriveRootFolderState {
+        val total = matches.size
+        val active = matches.filter { !it.trashed }
+        val trashed = matches.filter { it.trashed }
+
+        return when {
+            total == 1 && active.size == 1 -> DriveRootFolderState.Created(active.first())
+            total == 1 && trashed.size == 1 -> DriveRootFolderState.InTrash(trashed.first())
+            total > 1 -> DriveRootFolderState.Conflict(matches)
+            else -> DriveRootFolderState.UncertainCreation(fallbackReason)
         }
     }
 

@@ -55,11 +55,16 @@ class BackupApplication : Application() {
         HttpDriveIdentityClient()
     }
 
+    val driveFolderClient: com.androidbackup.app.data.drive.DriveFolderClient by lazy {
+        com.androidbackup.app.data.drive.HttpDriveFolderClient()
+    }
+
     val driveAccountRepository: DriveAccountRepository by lazy {
         DriveAccountRepository(
             linkedDriveAccountDao = database.linkedDriveAccountDao(),
             authGateway = driveAuthGateway,
-            identityClient = driveIdentityClient
+            identityClient = driveIdentityClient,
+            folderClient = driveFolderClient
         )
     }
 
