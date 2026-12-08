@@ -43,6 +43,20 @@ jobs:
         with:
           cache-provider: basic
 
+      - name: Prepare persistent debug keystore
+        if: github.ref == 'refs/heads/main'
+        env:
+          ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "${ANDROID_DEBUG_KEYSTORE_BASE64:-}" ]; then
+            echo "::notice::Persistent debug keystore secret not configured; using the default debug signing key."
+            exit 0
+          fi
+          umask 077
+          mkdir -p "$HOME/.android"
+          printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
+          test -s "$HOME/.android/debug.keystore"
+
       - name: Compile and run unit tests
         working-directory: android-backup
         run: bash ./gradlew :app:testDebugUnitTest --no-daemon --stacktrace
@@ -51,6 +65,10 @@ jobs:
         if: success()
         working-directory: android-backup
         run: bash ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Clean up debug keystore
+        if: always()
+        run: rm -f "$HOME/.android/debug.keystore"
 
       - name: Upload test reports
         if: always()
