@@ -49,13 +49,21 @@ jobs:
           ANDROID_DEBUG_KEYSTORE_BASE64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_BASE64 }}
         run: |
           if [ -z "${ANDROID_DEBUG_KEYSTORE_BASE64:-}" ]; then
-            echo "::notice::Persistent debug keystore secret not configured; using the default debug signing key."
-            exit 0
+            echo "::error::ANDROID_DEBUG_KEYSTORE_BASE64 secret is missing or empty on main."
+            exit 1
           fi
           umask 077
           mkdir -p "$HOME/.android"
           printf '%s' "$ANDROID_DEBUG_KEYSTORE_BASE64" | base64 --decode > "$HOME/.android/debug.keystore"
           test -s "$HOME/.android/debug.keystore"
+          expected_keystore_sha256="E3831AA73C4EA8D26FA7CFD7566AC0F079F726575FF8806B7B294B2F2CB84D4B"
+          actual_keystore_sha256="$(sha256sum "$HOME/.android/debug.keystore" | awk '{print $1}' | tr '[:lower:]' '[:upper:]')"
+          if [ "$actual_keystore_sha256" != "$expected_keystore_sha256" ]; then
+            echo "::error::Decoded debug keystore SHA-256 mismatch (expected $expected_keystore_sha256, got $actual_keystore_sha256)."
+            rm -f "$HOME/.android/debug.keystore"
+            exit 1
+          fi
+          echo "ANDROID_USER_HOME=$HOME/.android" >> "$GITHUB_ENV"
 
       - name: Compile and run unit tests
         working-directory: android-backup
@@ -66,9 +74,27 @@ jobs:
         working-directory: android-backup
         run: bash ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
+      - name: Verify debug APK signature
+        if: success() && github.ref == 'refs/heads/main'
+        run: |
+          apk_path="android-backup/app/build/outputs/apk/debug/app-debug.apk"
+          apksigner_bin="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          expected_apk_sha1="9a86f70f9e4c2f65192629129be437f88bc5aad1"
+          certs_output="$("$apksigner_bin" verify --print-certs "$apk_path")"
+          echo "$certs_output"
+          actual_apk_sha1="$(printf '%s\n' "$certs_output" | sed -n 's/^Signer #1 certificate SHA-1 digest: //p' | tr '[:upper:]' '[:lower:]' | tr -d ':\r[:space:]')"
+          if [ "$actual_apk_sha1" != "$expected_apk_sha1" ]; then
+            echo "::error::Debug APK SHA-1 mismatch (expected $expected_apk_sha1, got ${actual_apk_sha1:-<empty>})."
+            exit 1
+          fi
+
       - name: Clean up debug keystore
         if: always()
-        run: rm -f "$HOME/.android/debug.keystore"
+        run: |
+          rm -f "${ANDROID_USER_HOME:-$HOME/.android}/debug.keystore" "$HOME/.android/debug.keystore"
+          if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+            rm -f "$XDG_CONFIG_HOME/.android/debug.keystore"
+          fi
 
       - name: Upload test reports
         if: always()
