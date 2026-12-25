@@ -63,18 +63,25 @@ Questo file è il punto di coordinamento condiviso per lo sviluppo di OONI-Sync.
 
 ## 5. Stato corrente e baseline ufficiale
 
-- **Fasi precedentemente pubblicate e verificate tramite CI:**
+- **Fasi implementate, pubblicate e verificate tramite CI:**
   - **Fase 1C.1 — Autenticazione Google Drive e gestione dell'associazione account**.
-  - **Fase 1C.2 — Creazione e individuazione della cartella radice OONI-Sync su Google Drive**.
-- **Baseline GitHub `main` pubblicata prima del consolidamento locale:** `593e7b949d3ead90e2a77e65fd92bbe3f5f4013f` (messaggio: `ci: fix debug keystore path and verify APK signature`).
-  - Commit precedente Fase 1C.2: `fcc49bb2d4d4731b73530cba5c57403e9dc7dfdd` (`feat(drive): manage OONI-Sync backup root folder`).
+  - **Fase 1C.2 — Creazione e individuazione della cartella radice OONI-Sync su Google Drive**: consolidata, pubblicata su `main` e verificata tramite CI e test manuale.
+- **Baseline ufficiale pubblicata su GitHub `main` (verificata da Run #28):** `385739cd526e809b2c6017dc99e56683f1befa09` (messaggio: `docs: update project handoff status`).
+  - Commit del consolidamento Fase 1C.2 pubblicati su `main`:
+    - `8ddcf61436a1c7d94b23983c87fe4e8a406d5e9b` — `chore: ignore local Android Studio files`
+    - `b4c52dd3ddfcb810053fde6c718a3e6781df9d63` — `fix(drive): correct root folder lookup`
+    - `5b3d22f7b57bea9709f36ee4bf18e2da0a454eab` — `fix(ui): improve root folder action layout`
+    - `385739cd526e809b2c6017dc99e56683f1befa09` — `docs: update project handoff status`
+  - Commit precedenti di riferimento:
+    - `593e7b949d3ead90e2a77e65fd92bbe3f5f4013f` — `ci: fix debug keystore path and verify APK signature`
+    - `fcc49bb2d4d4731b73530cba5c57403e9dc7dfdd` — `feat(drive): manage OONI-Sync backup root folder`
 - **Database:**
   - Versione Room: 5.
   - Migrazione incrementale v4→v5: `MIGRATION_4_5`.
   - Schema esportato e versionato in: `android-backup/app/schemas/com.androidbackup.app.data.local.database.BackupDatabase/5.json`
   - Identity hash: `dbd7c352079f13b1038915443113af95`
   - Tabelle: 9, inclusa `linked_drive_account`.
-- **Correzioni locali della Fase 1C.2 (ancora da pubblicare su GitHub `main`):**
+- **Correzioni consolidate e pubblicate della Fase 1C.2:**
   - `android-backup/app/src/main/java/com/androidbackup/app/data/drive/DriveFolderClient.kt`:
     - Rimozione di `and sharedWithMe = false` dalla query Google Drive `files.list` (causa `HTTP 400 Invalid Value` sul parametro `q`).
     - Aggiunta di `ownedByMe` e `sharedWithMeTime` a `LIST_RESPONSE_FIELDS` con controllo fail-closed lato app (`ownedByMe` obbligatorio di tipo `Boolean`, `sharedWithMeTime` opzionale di tipo `String` se presente; esclusione di cartelle con `!ownedByMe || sharedWithMeTime != null`).
@@ -84,14 +91,20 @@ Questo file è il punto di coordinamento condiviso per lo sviluppo di OONI-Sync.
   - `android-backup/app/src/main/java/com/androidbackup/app/ui/components/DriveAccountCard.kt`:
     - Correzione grafica di `DriveRootFolderSection`: layout verticale `Column` con spaziatura di `8.dp` e `Modifier.fillMaxWidth()` sul pulsante `"Verifica o Crea Cartella"`.
   - `.gitignore`: aggiunte esclusioni locali per `/.idea/`, `/android-backup/.idea/`, `/android-backup/.gradle/`, `/android-backup/local.properties` e `/android-backup/gradle/gradle-daemon-jvm.properties`.
-- **Verifiche locali e manuali completate sulle modifiche locali:**
+- **Verifiche locali e manuali completate:**
   - Test unitari locali (`:app:testDebugUnitTest`): **232 superati**, 0 fallimenti, 0 errori, 0 ignorati (20 report XML).
   - Build APK Debug locale (`:app:assembleDebug`): `BUILD SUCCESSFUL`.
   - Firma SHA-1 dell'APK Debug verificata con `apksigner`: `9A:86:F7:0F:9E:4C:2F:65:19:26:29:12:9B:E4:37:F8:8B:C5:AA:D1` (corrispondente alla chiave registrata in Google Cloud).
   - Verifica manuale su dispositivo Android reale e Google Drive: **riuscita** — creazione della cartella radice `OONI-Sync` al primo utilizzo; dopo la chiusura e la riapertura dell'app, OONI-Sync riconosce nuovamente la cartella radice e restituisce **lo stesso ID Google Drive**, senza creare duplicati.
 - **Stato CI (GitHub Actions):**
-  - **Run #27** (Run ID: `48832872424`) su commit `593e7b949d3ead90e2a77e65fd92bbe3f5f4013f` *(precedente alle correzioni locali in consolidamento)*: https://github.com/JackZR86/OONI-Sync/actions/runs/48832872424
-  - **Run #24** (Run ID: `47632162895`) su commit `fcc49bb2d4d4731b73530cba5c57403e9dc7dfdd` (verifica Fase 1C.2): **SUCCESS**.
+  - **Run #28** (`Android CI`, Run ID: `51818534764`) su commit `385739cd526e809b2c6017dc99e56683f1befa09` (verifica consolidamento Fase 1C.2): **SUCCESS**.
+    - Test unitari: job completato con successo.
+    - Build `:app:assembleDebug`: `BUILD SUCCESSFUL`.
+    - Verifica firma APK: **SUCCESS** (SHA-1 certificato APK: `9a86f70f9e4c2f65192629129be437f88bc5aad1`).
+    - Artefatti caricati: `android-debug-apk` e `android-unit-test-reports`.
+    - Link CI: https://github.com/JackZR86/OONI-Sync/actions/runs/51818534764
+  - **Run #27** (Run ID: `48832872424`) su commit `593e7b949d3ead90e2a77e65fd92bbe3f5f4013f`: https://github.com/JackZR86/OONI-Sync/actions/runs/48832872424
+  - **Run #24** (Run ID: `47632162895`) su commit `fcc49bb2d4d4731b73530cba5c57403e9dc7dfdd` (verifica storica Fase 1C.2): **SUCCESS**.
     - Test unitari: **225 superati**, 0 fallimenti, 0 errori, 0 ignorati (aggregando i 20 report XML caricati come artefatto).
     - Build: `:app:assembleDebug` SUCCESSFUL.
     - Report test e APK Debug caricati correttamente.
@@ -103,9 +116,9 @@ Questo file è il punto di coordinamento condiviso per lo sviluppo di OONI-Sync.
     - Test unitari: 167 superati, 0 falliti, 0 ignorati.
     - Link CI: https://github.com/JackZR86/OONI-Sync/actions/runs/43700657405
 - **Attività ancora da svolgere / Prossimi passi:**
-  - Pubblicazione (commit selettivo e push su `main`) delle correzioni locali della Fase 1C.2, di `.gitignore` e dell'aggiornamento di questo documento.
-  - Nuova verifica GitHub Actions CI dopo la pubblicazione delle modifiche locali.
-  - Nessuna nuova fase è ancora iniziata.
+  - Pubblicazione su `main` delle correzioni locali della Fase 1C.2: **completata** (`385739cd526e809b2c6017dc99e56683f1befa09`).
+  - Verifica CI GitHub Actions successiva alla pubblicazione: **completata** (`Android CI` Run #28, **SUCCESS**).
+  - La **Fase 1C.2 è consolidata**; la fase successiva deve ancora essere progettata e non è ancora iniziata.
 
 ## 6. Sicurezza e integrità
 
