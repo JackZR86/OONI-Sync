@@ -17,6 +17,8 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.SocketTimeoutException
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -67,8 +69,20 @@ class HttpDriveFolderClientTest {
         override fun disconnect() {}
     }
 
+    private fun parseQueryParams(url: String): Map<String, String> {
+        val query = url.substringAfter('?', missingDelimiterValue = "")
+        if (query.isEmpty()) return emptyMap()
+        return query.split('&')
+            .filter { it.isNotEmpty() }
+            .associate { pair ->
+                val key = URLDecoder.decode(pair.substringBefore('='), StandardCharsets.UTF_8.name())
+                val value = URLDecoder.decode(pair.substringAfter('=', ""), StandardCharsets.UTF_8.name())
+                key to value
+            }
+    }
+
     @Test
-    fun listRootFolderMatches_includesSharedWithMeFalseInQueryAndParsesActiveAndTrashedFolders() = runTest {
+    fun listRootFolderMatches_excludesSharedWithMeFromQueryRequestsOwnershipFieldsAndParsesOwnedFolders() = runTest {
         var openedUrl: String? = null
         val handle = FakeHttpConnectionHandle(
             statusCode = 200,
@@ -80,6 +94,7 @@ class HttpDriveFolderClientTest {
                       "name": "OONI-Sync",
                       "mimeType": "application/vnd.google-apps.folder",
                       "trashed": false,
+                      "ownedByMe": true,
                       "appProperties": { "ooniSyncRole": "backup-root-v1" }
                     },
                     {
@@ -87,6 +102,7 @@ class HttpDriveFolderClientTest {
                       "name": "OONI-Sync-Old",
                       "mimeType": "application/vnd.google-apps.folder",
                       "trashed": true,
+                      "ownedByMe": true,
                       "appProperties": { "ooniSyncRole": "backup-root-v1" }
                     }
                   ]
@@ -105,7 +121,19 @@ class HttpDriveFolderClientTest {
         val matches = client.listRootFolderMatches("valid-token")
 
         assertNotNull(openedUrl)
-        assertTrue(openedUrl!!.contains("sharedWithMe"))
+        val params = parseQueryParams(openedUrl!!)
+        assertEquals("drive", params["spaces"])
+        assertEquals("user", params["corpora"])
+        assertEquals("1000", params["pageSize"])
+        assertEquals(
+            "mimeType = 'application/vnd.google-apps.folder' and appProperties has { key='ooniSyncRole' and value='backup-root-v1' }",
+            params["q"]
+        )
+        assertFalse(params["q"]!!.contains("sharedWithMe"))
+        assertEquals(
+            "nextPageToken,incompleteSearch,files(id,name,mimeType,parents,trashed,ownedByMe,sharedWithMeTime,appProperties,webViewLink)",
+            params["fields"]
+        )
         assertEquals(2, matches.size)
         assertEquals("folder-1", matches[0].id)
         assertFalse(matches[0].trashed)
@@ -141,6 +169,7 @@ class HttpDriveFolderClientTest {
                       "name": "OONI-Sync-RenamedByConsumer",
                       "mimeType": "application/vnd.google-apps.folder",
                       "trashed": false,
+                      "ownedByMe": true,
                       "appProperties": { "ooniSyncRole": "backup-root-v1" }
                     }
                   ]
@@ -171,6 +200,7 @@ class HttpDriveFolderClientTest {
                       "id": "p1-f1",
                       "mimeType": "application/vnd.google-apps.folder",
                       "trashed": false,
+                      "ownedByMe": true,
                       "appProperties": { "ooniSyncRole": "backup-root-v1" }
                     }
                   ]
@@ -186,6 +216,7 @@ class HttpDriveFolderClientTest {
                       "id": "p2-f2",
                       "mimeType": "application/vnd.google-apps.folder",
                       "trashed": false,
+                      "ownedByMe": true,
                       "appProperties": { "ooniSyncRole": "backup-root-v1" }
                     }
                   ]
@@ -221,7 +252,8 @@ class HttpDriveFolderClientTest {
                     {
                       "id": "f1",
                       "mimeType": "application/vnd.google-apps.folder",
-                      "trashed": false
+                      "trashed": false,
+                      "ownedByMe": true
                     }
                   ]
                 }
@@ -473,6 +505,288 @@ class HttpDriveFolderClientTest {
             fail("Attesa MalformedResponse per trashed non booleano in POST")
         } catch (e: DriveFolderException.MalformedResponse) {
             assertTrue(e.message!!.contains("trashed"))
+        }
+    }
+
+    @Test
+    fun listRootFolderMatches_filtersOutSharedAndNonOwnedFoldersAndKeepsOwnedTrashed() = runTest {
+        val handle = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "files": [
+                    {
+                      "id": "owned-active",
+                      "name": "OONI-Sync",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": true,
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    },
+                    {
+                      "id": "owned-null-shared-time",
+                      "name": "OONI-Sync-NullTime",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": true,
+                      "sharedWithMeTime": null,
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    },
+                    {
+                      "id": "owned-blank-shared-time",
+                      "name": "OONI-Sync-BlankTime",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": true,
+                      "sharedWithMeTime": "   ",
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    },
+                    {
+                      "id": "shared-folder",
+                      "name": "OONI-Sync-Shared",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": true,
+                      "sharedWithMeTime": "2026-12-01T10:00:00Z",
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    },
+                    {
+                      "id": "not-owned-folder",
+                      "name": "OONI-Sync-OtherOwner",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": false,
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    },
+                    {
+                      "id": "owned-trashed",
+                      "name": "OONI-Sync-Trash",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": true,
+                      "ownedByMe": true,
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    }
+                  ]
+                }
+            """.trimIndent()
+        )
+        val client = HttpDriveFolderClient({ handle }, UnconfinedTestDispatcher(testScheduler))
+
+        val matches = client.listRootFolderMatches("valid-token")
+
+        assertEquals(
+            listOf("owned-active", "owned-null-shared-time", "owned-blank-shared-time", "owned-trashed"),
+            matches.map { it.id }
+        )
+        assertTrue(matches.last().trashed)
+    }
+
+    @Test
+    fun listRootFolderMatches_onlySharedOrNonOwnedFolders_returnsEmptyList() = runTest {
+        val handle = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "files": [
+                    {
+                      "id": "shared-1",
+                      "name": "OONI-Sync-Shared",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": false,
+                      "sharedWithMeTime": "2026-12-01T10:00:00Z",
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    },
+                    {
+                      "id": "not-owned-1",
+                      "name": "OONI-Sync-Other",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": false,
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    }
+                  ]
+                }
+            """.trimIndent()
+        )
+        val client = HttpDriveFolderClient({ handle }, UnconfinedTestDispatcher(testScheduler))
+
+        val matches = client.listRootFolderMatches("valid-token")
+
+        assertTrue(matches.isEmpty())
+    }
+
+    @Test
+    fun listRootFolderMatches_paginationSkipsSharedAndNonOwnedOnFirstPageAndReturnsValidOnSecondPage() = runTest {
+        val urlsOpened = mutableListOf<String>()
+        val handle1 = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "nextPageToken": "page-2",
+                  "files": [
+                    {
+                      "id": "p1-shared",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": true,
+                      "sharedWithMeTime": "2026-12-01T10:00:00Z",
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    },
+                    {
+                      "id": "p1-other-owner",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": false,
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    }
+                  ]
+                }
+            """.trimIndent()
+        )
+        val handle2 = FakeHttpConnectionHandle(
+            statusCode = 200,
+            body = """
+                {
+                  "files": [
+                    {
+                      "id": "p2-valid",
+                      "name": "OONI-Sync",
+                      "mimeType": "application/vnd.google-apps.folder",
+                      "trashed": false,
+                      "ownedByMe": true,
+                      "appProperties": { "ooniSyncRole": "backup-root-v1" }
+                    }
+                  ]
+                }
+            """.trimIndent()
+        )
+        val client = HttpDriveFolderClient(
+            connectionFactory = { url ->
+                urlsOpened.add(url)
+                if (url.contains("pageToken=page-2")) handle2 else handle1
+            },
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler)
+        )
+
+        val matches = client.listRootFolderMatches("valid-token")
+
+        assertEquals(2, urlsOpened.size)
+        assertEquals(listOf("p2-valid"), matches.map { it.id })
+    }
+
+    @Test
+    fun listRootFolderMatches_ownedByMeMissingNullOrWrongType_throwsMalformedResponse() = runTest {
+        val handleMissing = FakeHttpConnectionHandle(
+            200,
+            """{"files": [{"id": "f1", "mimeType": "application/vnd.google-apps.folder", "trashed": false}]}"""
+        )
+        val client1 = HttpDriveFolderClient({ handleMissing }, UnconfinedTestDispatcher(testScheduler))
+        try {
+            client1.listRootFolderMatches("valid-token")
+            fail("Attesa MalformedResponse per ownedByMe mancante")
+        } catch (e: DriveFolderException.MalformedResponse) {
+            assertTrue(e.message!!.contains("ownedByMe"))
+        }
+
+        val handleNull = FakeHttpConnectionHandle(
+            200,
+            """{"files": [{"id": "f1", "mimeType": "application/vnd.google-apps.folder", "trashed": false, "ownedByMe": null}]}"""
+        )
+        val client2 = HttpDriveFolderClient({ handleNull }, UnconfinedTestDispatcher(testScheduler))
+        try {
+            client2.listRootFolderMatches("valid-token")
+            fail("Attesa MalformedResponse per ownedByMe null")
+        } catch (e: DriveFolderException.MalformedResponse) {
+            assertTrue(e.message!!.contains("ownedByMe"))
+        }
+
+        val handleWrongType = FakeHttpConnectionHandle(
+            200,
+            """{"files": [{"id": "f1", "mimeType": "application/vnd.google-apps.folder", "trashed": false, "ownedByMe": "true"}]}"""
+        )
+        val client3 = HttpDriveFolderClient({ handleWrongType }, UnconfinedTestDispatcher(testScheduler))
+        try {
+            client3.listRootFolderMatches("valid-token")
+            fail("Attesa MalformedResponse per ownedByMe non booleano")
+        } catch (e: DriveFolderException.MalformedResponse) {
+            assertTrue(e.message!!.contains("ownedByMe"))
+        }
+    }
+
+    @Test
+    fun listRootFolderMatches_sharedWithMeTimeWrongType_throwsMalformedResponse() = runTest {
+        val handle = FakeHttpConnectionHandle(
+            200,
+            """{"files": [{"id": "f1", "mimeType": "application/vnd.google-apps.folder", "trashed": false, "ownedByMe": true, "sharedWithMeTime": 12345}]}"""
+        )
+        val client = HttpDriveFolderClient({ handle }, UnconfinedTestDispatcher(testScheduler))
+        try {
+            client.listRootFolderMatches("valid-token")
+            fail("Attesa MalformedResponse per sharedWithMeTime non stringa")
+        } catch (e: DriveFolderException.MalformedResponse) {
+            assertTrue(e.message!!.contains("sharedWithMeTime"))
+        }
+    }
+
+    @Test
+    fun listRootFolderMatches_http400WithErrorsArray_extractsDiagnosticDetails() = runTest {
+        val handle = FakeHttpConnectionHandle(
+            statusCode = 400,
+            errorBody = """
+                {
+                  "error": {
+                    "code": 400,
+                    "message": "Invalid Value",
+                    "errors": [
+                      {
+                        "message": "Invalid Value",
+                        "domain": "global",
+                        "reason": "invalid",
+                        "location": "q",
+                        "locationType": "parameter"
+                      }
+                    ]
+                  }
+                }
+            """.trimIndent()
+        )
+        val client = HttpDriveFolderClient({ handle }, UnconfinedTestDispatcher(testScheduler))
+        try {
+            client.listRootFolderMatches("valid-token")
+            fail("Attesa HttpError 400")
+        } catch (e: DriveFolderException.HttpError) {
+            assertEquals(400, e.statusCode)
+            assertTrue(e.message!!.contains("Invalid Value"))
+            assertTrue(e.message!!.contains("reason=invalid"))
+            assertTrue(e.message!!.contains("location=q"))
+            assertTrue(e.message!!.contains("locationType=parameter"))
+        }
+    }
+
+    @Test
+    fun createRootFolder_http400WithoutErrorsArrayOrMalformedJson_extractsBaseMessageOrFallback() = runTest {
+        val handle1 = FakeHttpConnectionHandle(
+            statusCode = 400,
+            errorBody = """{"error": {"code": 400, "message": "Invalid Value"}}"""
+        )
+        val client1 = HttpDriveFolderClient({ handle1 }, UnconfinedTestDispatcher(testScheduler))
+        try {
+            client1.createRootFolder("valid-token")
+            fail("Attesa HttpError 400")
+        } catch (e: DriveFolderException.HttpError) {
+            assertEquals(400, e.statusCode)
+            assertTrue(e.message!!.contains("Invalid Value"))
+        }
+
+        val handle2 = FakeHttpConnectionHandle(statusCode = 400, errorBody = "not-json-error")
+        val client2 = HttpDriveFolderClient({ handle2 }, UnconfinedTestDispatcher(testScheduler))
+        try {
+            client2.createRootFolder("valid-token")
+            fail("Attesa HttpError 400")
+        } catch (e: DriveFolderException.HttpError) {
+            assertEquals(400, e.statusCode)
+            assertTrue(e.message!!.contains("HTTP 400"))
         }
     }
 }

@@ -169,7 +169,7 @@ class HttpDriveFolderClient(
     }
 
     private fun buildListUrl(pageToken: String?): String {
-        val qQuery = "mimeType = '$FOLDER_MIME_TYPE' and appProperties has { key='$MARKER_KEY' and value='$MARKER_VALUE' } and sharedWithMe = false"
+        val qQuery = "mimeType = '$FOLDER_MIME_TYPE' and appProperties has { key='$MARKER_KEY' and value='$MARKER_VALUE' }"
         val encodedQ = URLEncoder.encode(qQuery, "UTF-8")
         val encodedFields = URLEncoder.encode(LIST_RESPONSE_FIELDS, "UTF-8")
 
@@ -249,6 +249,25 @@ class HttpDriveFolderClient(
                 val mimeType = item.getString("mimeType")
                 if (mimeType != FOLDER_MIME_TYPE) {
                     throw DriveFolderException.MalformedResponse("Elemento restituito con mimeType non conforme a cartella ($mimeType).")
+                }
+
+                if (!item.has("ownedByMe") || item.isNull("ownedByMe") || item.opt("ownedByMe") !is Boolean) {
+                    throw DriveFolderException.MalformedResponse("Elemento cartella restituito da Google Drive privo di campo 'ownedByMe' o di tipo non booleano.")
+                }
+                val ownedByMe = item.getBoolean("ownedByMe")
+
+                val sharedWithMeTime = if (item.has("sharedWithMeTime") && !item.isNull("sharedWithMeTime")) {
+                    val rawSharedTime = item.opt("sharedWithMeTime")
+                    if (rawSharedTime !is String) {
+                        throw DriveFolderException.MalformedResponse("Campo 'sharedWithMeTime' con tipo non stringa.")
+                    }
+                    rawSharedTime.trim().takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+
+                if (!ownedByMe || sharedWithMeTime != null) {
+                    continue
                 }
 
                 val appPropsMap = mutableMapOf<String, String>()
@@ -335,7 +354,27 @@ class HttpDriveFolderClient(
         return try {
             val root = JSONObject(errorJson)
             val errorObj = root.optJSONObject("error") ?: return null
-            errorObj.optNullableNonBlankString("message")?.take(160)
+            val baseMessage = errorObj.optNullableNonBlankString("message") ?: return null
+            val errorsArray = errorObj.optJSONArray("errors")
+            if (errorsArray != null && errorsArray.length() > 0) {
+                val firstErr = errorsArray.optJSONObject(0)
+                if (firstErr != null) {
+                    val reason = firstErr.optNullableNonBlankString("reason")
+                    val location = firstErr.optNullableNonBlankString("location")
+                    val locationType = firstErr.optNullableNonBlankString("locationType")
+
+                    val details = listOfNotNull(
+                        reason?.let { "reason=$it" },
+                        location?.let { "location=$it" },
+                        locationType?.let { "locationType=$it" }
+                    ).joinToString(", ")
+
+                    if (details.isNotEmpty()) {
+                        return "$baseMessage ($details)".take(200)
+                    }
+                }
+            }
+            baseMessage.take(160)
         } catch (_: JSONException) {
             null
         }
@@ -370,7 +409,7 @@ class HttpDriveFolderClient(
         const val MARKER_KEY = "ooniSyncRole"
         const val MARKER_VALUE = "backup-root-v1"
         private const val FILES_ENDPOINT = "https://www.googleapis.com/drive/v3/files"
-        private const val LIST_RESPONSE_FIELDS = "nextPageToken,incompleteSearch,files(id,name,mimeType,parents,trashed,appProperties,webViewLink)"
+        private const val LIST_RESPONSE_FIELDS = "nextPageToken,incompleteSearch,files(id,name,mimeType,parents,trashed,ownedByMe,sharedWithMeTime,appProperties,webViewLink)"
         private const val POST_RESPONSE_FIELDS = "id,name,mimeType,parents,trashed,appProperties,webViewLink,createdTime,modifiedTime"
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 15_000
