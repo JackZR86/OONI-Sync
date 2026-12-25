@@ -24,6 +24,9 @@ interface PendingDirectoryDao {
     @Query("SELECT COUNT(*) FROM pending_directories WHERE scan_session_id = :sessionId")
     suspend fun countPendingForSession(sessionId: String): Int
 
+    @Query("SELECT COUNT(*) FROM pending_directories WHERE scan_session_id = :sessionId AND backup_folder_id = :folderId")
+    suspend fun countPendingForFolder(sessionId: String, folderId: String): Int
+
     @Query("SELECT * FROM pending_directories WHERE scan_session_id = :sessionId ORDER BY enqueue_timestamp ASC")
     suspend fun getPendingDirectories(sessionId: String): List<PendingDirectoryEntity>
 

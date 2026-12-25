@@ -45,6 +45,17 @@ interface ScanErrorDao {
     )
     suspend fun countDiscoveryErrorsForFolder(sessionId: String, folderId: String): Int
 
+    @Query(
+        """
+        SELECT COUNT(*) FROM scan_errors
+        WHERE scan_session_id = :sessionId
+          AND backup_folder_id = :folderId
+          AND error_type = 'PERMISSION_REVOKED'
+          AND severity = 'ERROR'
+        """
+    )
+    suspend fun countPermissionRevokedErrorsForFolder(sessionId: String, folderId: String): Int
+
     @Query("DELETE FROM scan_errors WHERE scan_session_id = :sessionId")
     suspend fun deleteErrorsBySession(sessionId: String): Int
 

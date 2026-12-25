@@ -6,6 +6,8 @@ import com.androidbackup.app.data.local.dao.*
 import com.androidbackup.app.data.local.entity.*
 import com.androidbackup.app.data.saf.SafPermissionManager
 import com.androidbackup.app.data.scan.DiscoveryOutcome
+import com.androidbackup.app.data.scan.FolderScanCompleteness
+import com.androidbackup.app.data.scan.FolderScanCompletenessReason
 import com.androidbackup.app.data.scan.LocalFileFingerprinter
 import com.androidbackup.app.data.scan.LocalFolderScanner
 import com.androidbackup.app.data.scan.ScanPersistenceException
@@ -67,7 +69,11 @@ class ScanRepository(
 ) {
 
     private val scanMutex = Mutex()
+
+    @Volatile
     private var scanJob: Job? = null
+
+    private val activeScanSessionId = AtomicReference<String?>(null)
     private val repositoryScope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     @Volatile
@@ -185,9 +191,19 @@ class ScanRepository(
                     }
                 }
 
-                // 3. Sotto coordinatore condiviso: verifica cartelle accessibili e crea atomicamente la sessione
+                // 3. Sotto coordinatore condiviso: verifica cartelle abilitate e accessibili e crea atomicamente la sessione
                 val newSession = lifecycleCoordinator.withLock {
-                    val accessibleFolders = folderDao.getFolders()
+                    val allFolders = folderDao.getFolders()
+                    if (allFolders.isEmpty()) {
+                        throw IllegalStateException("Nessuna cartella configurata per la scansione.")
+                    }
+
+                    val enabledFolders = allFolders.filter { it.enabled }
+                    if (enabledFolders.isEmpty()) {
+                        throw IllegalStateException("Tutte le cartelle configurate sono disabilitate.")
+                    }
+
+                    val scannableFolders = enabledFolders
                         .map { entity ->
                             val uri = Uri.parse(entity.treeUri)
                             val hasPermission = safPermissionManager.hasPersistedReadPermission(uri)
@@ -195,19 +211,21 @@ class ScanRepository(
                         }
                         .filter { it.isAccessible }
 
-                    if (accessibleFolders.isEmpty()) {
-                        throw IllegalStateException("Nessuna cartella configurata o accessibile per la scansione.")
+                    if (scannableFolders.isEmpty()) {
+                        throw IllegalStateException(
+                            "Nessuna cartella abilitata è attualmente accessibile. Ripristinare le autorizzazioni SAF."
+                        )
                     }
 
                     resetPipelineControlFlags()
                     scanner.createNewSession(
-                        folders = accessibleFolders,
+                        folders = scannableFolders,
                         fingerprintMode = mode,
                         fingerprintMaxCacheAgeMs = maxCacheAgeMs
                     )
                 }
 
-                // 4. Recupera le regole di esclusione correnti
+                // 4. Leggi esclusioni aggiornate dalle impostazioni
                 val exclusions = settingsRepository.getCurrentSettings().exclusions
 
                 // 5. Lancia la pipeline in background
@@ -353,7 +371,7 @@ class ScanRepository(
         check(scanJob == null || scanJob!!.isCompleted) {
             "Impossibile avviare una scansione: un job precedente non è ancora terminato."
         }
-        scanJob = repositoryScope.launch {
+        val job = repositoryScope.launch(start = CoroutineStart.LAZY) {
             try {
                 runPipeline(sessionId, exclusions)
             } catch (e: CancellationException) {
@@ -395,9 +413,16 @@ class ScanRepository(
                     completeDeferredStopIfRequested(sessionId)
                     resetPipelineControlFlags()
                     pendingStopAction.set(null)
+                    activeScanSessionId.compareAndSet(sessionId, null)
                 }
             }
         }
+        scanJob = job
+        activeScanSessionId.set(sessionId)
+        job.invokeOnCompletion {
+            activeScanSessionId.compareAndSet(sessionId, null)
+        }
+        job.start()
     }
 
     private suspend fun runPipeline(sessionId: String, exclusions: List<String>) {
@@ -736,7 +761,20 @@ class ScanRepository(
         try {
             val completedToKeep = scanSessionDao.getRecentCompletedSessionIds(2)
             val activeToKeep = scanSessionDao.getActiveSessionIds()
-            val keepIds = (completedToKeep + activeToKeep + currentSessionId).distinct()
+            val configuredFolderIds = folderDao.getFolders().map { it.id }
+            val reliablePerFolderToKeep = configuredFolderIds.mapNotNull { folderId ->
+                scanSessionDao.getLatestReliableInventorySessionIdForFolder(folderId)
+            }
+            val latestAttemptPerFolderToKeep = configuredFolderIds.mapNotNull { folderId ->
+                scanSessionDao.getLatestSessionIdForFolder(folderId)
+            }
+            val keepIds = (
+                completedToKeep +
+                    activeToKeep +
+                    reliablePerFolderToKeep +
+                    latestAttemptPerFolderToKeep +
+                    currentSessionId
+                ).distinct()
 
             if (keepIds.isNotEmpty()) {
                 scannedDocumentDao.deleteDocumentsNotInSessions(keepIds)
@@ -849,37 +887,181 @@ class ScanRepository(
     }
 
     /**
-     * Restituisce le statistiche dell'inventario per una specifica cartella, ricavate
-     * dall'ultima sessione completata oppure dall'ultima sessione attiva.
+     * Restituisce l'ultima sessione (qualsiasi stato) a cui la cartella [folderId] ha partecipato.
+     * Utile per storico e diagnostica errori; non garantisce che l'inventario sia completo o affidabile.
      */
-    suspend fun getFolderStats(folderId: String): FolderInventoryStats = withContext(ioDispatcher) {
-        val targetSession = scanSessionDao.getLatestCompletedSession()
-            ?: scanSessionDao.getLatestSession()
+    suspend fun getLatestSessionForFolder(folderId: String): ScanSessionEntity? = withContext(ioDispatcher) {
+        scanSessionDao.getLatestSessionForFolder(folderId)
+    }
 
-        if (targetSession == null) {
-            return@withContext FolderInventoryStats(
+    /**
+     * Restituisce l'ultima sessione con inventario affidabile per la cartella [folderId],
+     * idonea come riferimento per il futuro confronto locale-remoto.
+     */
+    suspend fun getLatestReliableInventorySessionForFolder(folderId: String): ScanSessionEntity? = withContext(ioDispatcher) {
+        scanSessionDao.getLatestReliableInventorySessionForFolder(folderId)
+    }
+
+    /**
+     * Valuta in modo deterministico l'affidabilità dell'inventario della cartella [folderId]
+     * nella sessione [sessionId], calcolando sempre tutti i contatori diagnostici disponibili.
+     */
+    suspend fun evaluateFolderScanCompleteness(
+        sessionId: String,
+        folderId: String
+    ): FolderScanCompleteness = withContext(ioDispatcher) {
+        val session = scanSessionDao.getSessionById(sessionId)
+            ?: return@withContext FolderScanCompleteness(
+                sessionId = sessionId,
                 folderId = folderId,
-                fileCount = 0,
-                directoryCount = 0,
-                totalKnownBytes = 0L,
-                unknownSizeCount = 0,
-                excludedCount = 0
+                wasScannedInSession = false,
+                pendingDirectoryCount = 0,
+                discoveryErrorCount = 0,
+                permissionRevokedErrorCount = 0,
+                fingerprintingFailedCount = 0,
+                unsupportedFileCount = 0,
+                reason = FolderScanCompletenessReason.SESSION_NOT_FOUND
             )
+
+        val wasScanned = scannedDocumentDao.wasFolderScannedInSession(sessionId, folderId)
+        val pendingCount = pendingDirectoryDao.countPendingForFolder(sessionId, folderId)
+        val discoveryErrorCount = scanErrorDao.countDiscoveryErrorsForFolder(sessionId, folderId)
+        val permissionRevokedCount = scanErrorDao.countPermissionRevokedErrorsForFolder(sessionId, folderId)
+        val fingerprintingFailedCount = scannedDocumentDao.countFingerprintsByStatusForFolder(
+            sessionId = sessionId,
+            folderId = folderId,
+            status = FingerprintStatus.FAILED.name
+        )
+        val unsupportedFileCount = scannedDocumentDao.countFingerprintsByStatusForFolder(
+            sessionId = sessionId,
+            folderId = folderId,
+            status = FingerprintStatus.UNSUPPORTED.name
+        )
+
+        val isFinalized = session.scanPhase == ScanPhase.COMPLETED.name &&
+            (session.status == ScanSessionStatus.COMPLETED.name ||
+                session.status == ScanSessionStatus.COMPLETED_WITH_ERRORS.name)
+
+        val reason = when {
+            !isFinalized -> FolderScanCompletenessReason.SESSION_NOT_FINALIZED
+            !wasScanned -> FolderScanCompletenessReason.FOLDER_NOT_SCANNED_IN_SESSION
+            permissionRevokedCount > 0 -> FolderScanCompletenessReason.PERMISSION_REVOKED_DURING_SESSION
+            pendingCount > 0 -> FolderScanCompletenessReason.PENDING_DIRECTORIES_REMAINING
+            discoveryErrorCount > 0 -> FolderScanCompletenessReason.DISCOVERY_ERRORS_PRESENT
+            else -> FolderScanCompletenessReason.COMPLETE
         }
 
-        val fileCount = scannedDocumentDao.countFilesForFolder(targetSession.id, folderId)
-        val dirCount = scannedDocumentDao.countDirectoriesForFolder(targetSession.id, folderId)
-        val knownBytes = scannedDocumentDao.sumKnownBytesForFolder(targetSession.id, folderId)
-        val unknownCount = scannedDocumentDao.countUnknownSizeFilesForFolder(targetSession.id, folderId)
-        val excludedCount = scannedDocumentDao.countExcludedForFolder(targetSession.id, folderId)
+        FolderScanCompleteness(
+            sessionId = sessionId,
+            folderId = folderId,
+            wasScannedInSession = wasScanned,
+            pendingDirectoryCount = pendingCount,
+            discoveryErrorCount = discoveryErrorCount,
+            permissionRevokedErrorCount = permissionRevokedCount,
+            fingerprintingFailedCount = fingerprintingFailedCount,
+            unsupportedFileCount = unsupportedFileCount,
+            reason = reason
+        )
+    }
 
-        FolderInventoryStats(
+    /**
+     * Verifica se [sessionId] corrisponde effettivamente a una scansione viva in questa istanza di [ScanRepository].
+     * Una sessione `RUNNING` senza Job associato o con Job non attivo (es. sessione orfana post-crash) restituisce `false`.
+     */
+    private fun isLiveRunningSession(sessionId: String): Boolean {
+        val currentSessionId = activeScanSessionId.get()
+        val currentJob = scanJob
+        return currentSessionId == sessionId && currentJob != null && currentJob.isActive
+    }
+
+    /**
+     * Restituisce uno snapshot coerente (transazionale Room) delle statistiche dell'inventario per [folderId]:
+     * - Durante una scansione attiva e viva (`RUNNING` con job associato) a cui la cartella partecipa:
+     *   restituisce il progresso corrente con [FolderInventoryStatsSource.ACTIVE_SCAN_IN_PROGRESS].
+     * - Altrimenti (incluse sessioni `PAUSED` o sessioni `RUNNING` orfane post-crash):
+     *   legge esclusivamente dall'ultimo inventario affidabile con [FolderInventoryStatsSource.RELIABLE_INVENTORY]
+     *   (anche se la cartella è vuota con `fileCount == 0`).
+     * - Se non esiste alcun inventario affidabile: restituisce [FolderInventoryStatsSource.NO_RELIABLE_INVENTORY]
+     *   con `sourceSessionId = null` e `hasReliableInventory = false`, senza mai esporre sessioni parziali come complete.
+     */
+    suspend fun getFolderStats(folderId: String): FolderInventoryStats = withContext(ioDispatcher) {
+        lateinit var snapshot: FolderInventoryStats
+
+        runInTransaction {
+            val reliableSession = scanSessionDao.getLatestReliableInventorySessionForFolder(folderId)
+            val activeSession = scanSessionDao.getRunningOrPausedSession()
+
+            val isActiveScanForFolder = activeSession != null &&
+                activeSession.status == ScanSessionStatus.RUNNING.name &&
+                isLiveRunningSession(activeSession.id) &&
+                scannedDocumentDao.wasFolderScannedInSession(activeSession.id, folderId)
+
+            snapshot = when {
+                isActiveScanForFolder -> buildFolderStatsForSession(
+                    sessionId = activeSession!!.id,
+                    folderId = folderId,
+                    source = FolderInventoryStatsSource.ACTIVE_SCAN_IN_PROGRESS,
+                    hasReliableInventory = reliableSession != null
+                )
+                reliableSession != null -> buildFolderStatsForSession(
+                    sessionId = reliableSession.id,
+                    folderId = folderId,
+                    source = FolderInventoryStatsSource.RELIABLE_INVENTORY,
+                    hasReliableInventory = true
+                )
+                else -> FolderInventoryStats(
+                    folderId = folderId,
+                    fileCount = 0,
+                    directoryCount = 0,
+                    totalKnownBytes = 0L,
+                    unknownSizeCount = 0,
+                    excludedCount = 0,
+                    source = FolderInventoryStatsSource.NO_RELIABLE_INVENTORY,
+                    sourceSessionId = null,
+                    hasReliableInventory = false,
+                    fingerprintingFailedCount = 0,
+                    unsupportedFileCount = 0
+                )
+            }
+        }
+
+        snapshot
+    }
+
+    private suspend fun buildFolderStatsForSession(
+        sessionId: String,
+        folderId: String,
+        source: FolderInventoryStatsSource,
+        hasReliableInventory: Boolean
+    ): FolderInventoryStats {
+        val fileCount = scannedDocumentDao.countFilesForFolder(sessionId, folderId)
+        val dirCount = scannedDocumentDao.countDirectoriesForFolder(sessionId, folderId)
+        val knownBytes = scannedDocumentDao.sumKnownBytesForFolder(sessionId, folderId)
+        val unknownCount = scannedDocumentDao.countUnknownSizeFilesForFolder(sessionId, folderId)
+        val excludedCount = scannedDocumentDao.countExcludedForFolder(sessionId, folderId)
+        val fingerprintingFailedCount = scannedDocumentDao.countFingerprintsByStatusForFolder(
+            sessionId = sessionId,
+            folderId = folderId,
+            status = FingerprintStatus.FAILED.name
+        )
+        val unsupportedFileCount = scannedDocumentDao.countFingerprintsByStatusForFolder(
+            sessionId = sessionId,
+            folderId = folderId,
+            status = FingerprintStatus.UNSUPPORTED.name
+        )
+
+        return FolderInventoryStats(
             folderId = folderId,
             fileCount = fileCount,
             directoryCount = dirCount,
             totalKnownBytes = knownBytes,
             unknownSizeCount = unknownCount,
-            excludedCount = excludedCount
+            excludedCount = excludedCount,
+            source = source,
+            sourceSessionId = sessionId,
+            hasReliableInventory = hasReliableInventory,
+            fingerprintingFailedCount = fingerprintingFailedCount,
+            unsupportedFileCount = unsupportedFileCount
         )
     }
 

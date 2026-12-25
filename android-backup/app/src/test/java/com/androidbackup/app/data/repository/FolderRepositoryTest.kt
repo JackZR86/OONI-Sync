@@ -519,4 +519,44 @@ class FolderRepositoryTest {
 
         database.openHelper.writableDatabase.execSQL("DROP TRIGGER IF EXISTS trigger_fail_fp_delete;")
     }
+
+    @Test
+    fun testUpdateEnabledFalsePreservesFingerprintsAndPersistedPermission() = runBlocking {
+        val uri = Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADocuments")
+        val folder = repository.addFolder(uri, Priority.NORMALE, false).getOrThrow()
+
+        database.fileFingerprintDao().upsertFingerprint(
+            FileFingerprintEntity(
+                id = "fp-disabled-keep",
+                backupFolderId = folder.id,
+                documentId = "doc:keep",
+                documentUri = "$uri/document/doc%3Akeep",
+                relativePath = "keep.txt",
+                mimeType = "text/plain",
+                sizeBytes = 32L,
+                lastModifiedTimestamp = 10_000L,
+                computedBytes = 32L,
+                sha256Hex = "c".repeat(64),
+                lastContentHashedTimestamp = 20_000L,
+                lastMetadataMatchedTimestamp = 20_000L,
+                lastSeenSessionId = "sess-prev"
+            )
+        )
+
+        val result = repository.updateEnabled(folder.id, false)
+        assertTrue(result.isSuccess)
+
+        val updated = database.folderDao().getFolderById(folder.id)
+        assertNotNull(updated)
+        assertFalse("La cartella deve risultare disabilitata", updated!!.enabled)
+        assertEquals(
+            "Disabilitare la cartella non deve cancellare i fingerprint memorizzati",
+            1,
+            database.fileFingerprintDao().countByFolder(folder.id)
+        )
+        assertTrue(
+            "Disabilitare la cartella non deve rilasciare il permesso SAF persistente",
+            fakeSafPermissionManager.hasPersistedReadPermission(uri)
+        )
+    }
 }

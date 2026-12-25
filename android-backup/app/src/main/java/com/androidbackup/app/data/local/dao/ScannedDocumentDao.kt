@@ -8,6 +8,20 @@ import com.androidbackup.app.data.local.entity.ScannedDocumentEntity
 import kotlinx.coroutines.flow.Flow
 
 /**
+ * Origine autorevole delle statistiche di inventario restituite da `ScanRepository.getFolderStats()` (Fase 2A.1).
+ */
+enum class FolderInventoryStatsSource {
+    /** Nessun inventario affidabile disponibile (cartella mai scansionata o solo sessioni parziali/fallite). */
+    NO_RELIABLE_INVENTORY,
+
+    /** Progresso in corso di una scansione attiva (`RUNNING`) a cui la cartella sta partecipando. */
+    ACTIVE_SCAN_IN_PROGRESS,
+
+    /** Statistiche provenienti dall'ultimo inventario affidabile completato della cartella (anche se vuota). */
+    RELIABLE_INVENTORY
+}
+
+/**
  * Riepilogo statistiche inventario per cartella principale.
  */
 data class FolderInventoryStats(
@@ -16,7 +30,12 @@ data class FolderInventoryStats(
     val directoryCount: Int,
     val totalKnownBytes: Long,
     val unknownSizeCount: Int,
-    val excludedCount: Int
+    val excludedCount: Int,
+    val source: FolderInventoryStatsSource = FolderInventoryStatsSource.NO_RELIABLE_INVENTORY,
+    val sourceSessionId: String? = null,
+    val hasReliableInventory: Boolean = (source == FolderInventoryStatsSource.RELIABLE_INVENTORY),
+    val fingerprintingFailedCount: Int = 0,
+    val unsupportedFileCount: Int = 0
 )
 
 @Dao
@@ -135,6 +154,41 @@ interface ScannedDocumentDao {
 
     @Query("SELECT DISTINCT backup_folder_id FROM scanned_documents WHERE scan_session_id = :sessionId")
     suspend fun getDistinctFolderIdsForSession(sessionId: String): List<String>
+
+    @Query(
+        """
+        SELECT COUNT(*) > 0 FROM scanned_documents
+        WHERE scan_session_id = :sessionId
+          AND backup_folder_id = :folderId
+          AND is_directory = 1
+          AND relative_path = ''
+        """
+    )
+    suspend fun wasFolderScannedInSession(sessionId: String, folderId: String): Boolean
+
+    @Query(
+        """
+        SELECT COUNT(*) FROM scanned_documents
+        WHERE scan_session_id = :sessionId
+          AND backup_folder_id = :folderId
+          AND is_directory = 0
+          AND is_excluded = 0
+          AND fingerprint_status = :status
+        """
+    )
+    suspend fun countFingerprintsByStatusForFolder(sessionId: String, folderId: String, status: String): Int
+
+    @Query(
+        """
+        SELECT * FROM scanned_documents
+        WHERE scan_session_id = :sessionId
+          AND backup_folder_id = :folderId
+          AND is_directory = 0
+          AND is_excluded = 0
+        ORDER BY relative_path ASC
+        """
+    )
+    suspend fun getIncludedFilesForFolderInSession(sessionId: String, folderId: String): List<ScannedDocumentEntity>
 
     @Query("DELETE FROM scanned_documents WHERE scan_session_id = :sessionId")
     suspend fun deleteDocumentsBySession(sessionId: String): Int

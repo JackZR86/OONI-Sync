@@ -6,6 +6,7 @@ import android.provider.DocumentsContract
 import androidx.room.Room
 import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
+import com.androidbackup.app.data.local.dao.FolderInventoryStatsSource
 import com.androidbackup.app.data.local.database.BackupDatabase
 import com.androidbackup.app.data.local.entity.BackupFolderEntity
 import com.androidbackup.app.data.local.entity.FingerprintMode
@@ -412,10 +413,11 @@ class LocalFolderScannerTest {
 
     @Test
     fun test12_InventoryPersistenceInRoom() = runBlocking {
-        fakeSafTreeReader.addFile(treeUri, rootDocId, "doc:persist", "foto.png", 1500000L)
+        registerReadableFile(rootDocId, "doc:persist", "foto.png", 1500000L, mimeType = "image/png")
 
-        val session = scanner.createNewSession(folderRepository.getFolders())
-        scanner.runScan(session.id, emptyList())
+        val session = scanRepository.startNewScan().getOrThrow()
+        awaitSessionStatus(session.id, ScanSessionStatus.COMPLETED)
+        scanRepository.awaitActiveJobCompletion()
 
         // Verifica query Room DAO
         val count = database.scannedDocumentDao().countFilesForSession(session.id)
@@ -427,6 +429,9 @@ class LocalFolderScannerTest {
         val stats = scanRepository.getFolderStats(configuredFolder.id)
         assertEquals(1, stats.fileCount)
         assertEquals(1500000L, stats.totalKnownBytes)
+        assertEquals(FolderInventoryStatsSource.RELIABLE_INVENTORY, stats.source)
+        assertEquals(session.id, stats.sourceSessionId)
+        assertTrue(stats.hasReliableInventory)
     }
 
     @Test

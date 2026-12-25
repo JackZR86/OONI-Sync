@@ -201,6 +201,137 @@ interface ScanSessionDao {
     @Query("SELECT id FROM scan_sessions WHERE status IN ('RUNNING', 'PAUSED')")
     suspend fun getActiveSessionIds(): List<String>
 
+    /**
+     * Restituisce l'ultima sessione (qualsiasi stato) in cui la cartella [folderId] ha effettivamente
+     * partecipato tramite la sua riga radice. Utile per storico e diagnostica errori.
+     */
+    @Query(
+        """
+        SELECT s.*
+        FROM scan_sessions s
+        WHERE EXISTS (
+            SELECT 1 FROM scanned_documents d
+            WHERE d.scan_session_id = s.id
+              AND d.backup_folder_id = :folderId
+              AND d.is_directory = 1
+              AND d.relative_path = ''
+        )
+        ORDER BY s.started_timestamp DESC, s.rowid DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getLatestSessionForFolder(folderId: String): ScanSessionEntity?
+
+    /**
+     * Variante leggera che restituisce solo l'ID dell'ultima sessione in cui la cartella ha partecipato.
+     */
+    @Query(
+        """
+        SELECT s.id
+        FROM scan_sessions s
+        WHERE EXISTS (
+            SELECT 1 FROM scanned_documents d
+            WHERE d.scan_session_id = s.id
+              AND d.backup_folder_id = :folderId
+              AND d.is_directory = 1
+              AND d.relative_path = ''
+        )
+        ORDER BY s.started_timestamp DESC, s.rowid DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getLatestSessionIdForFolder(folderId: String): String?
+
+    /**
+     * Restituisce l'ultima sessione che costituisce un inventario affidabile per la singola cartella [folderId].
+     *
+     * Condizioni vincolanti:
+     * - sessione finalizzata (`scan_phase = 'COMPLETED'`)
+     * - stato `COMPLETED` o `COMPLETED_WITH_ERRORS`
+     * - cartella presente nella sessione con la propria riga radice (`is_directory = 1 AND relative_path = ''`)
+     * - nessuna directory pendente residua per la cartella
+     * - nessun errore `DISCOVERY` con severità `ERROR` per la cartella
+     * - nessun errore `PERMISSION_REVOKED` (in qualsiasi fase) per la cartella
+     */
+    @Query(
+        """
+        SELECT s.*
+        FROM scan_sessions s
+        WHERE s.scan_phase = 'COMPLETED'
+          AND s.status IN ('COMPLETED', 'COMPLETED_WITH_ERRORS')
+          AND EXISTS (
+              SELECT 1 FROM scanned_documents d
+              WHERE d.scan_session_id = s.id
+                AND d.backup_folder_id = :folderId
+                AND d.is_directory = 1
+                AND d.relative_path = ''
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM pending_directories p
+              WHERE p.scan_session_id = s.id
+                AND p.backup_folder_id = :folderId
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM scan_errors e
+              WHERE e.scan_session_id = s.id
+                AND e.backup_folder_id = :folderId
+                AND e.error_phase = 'DISCOVERY'
+                AND e.severity = 'ERROR'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM scan_errors e
+              WHERE e.scan_session_id = s.id
+                AND e.backup_folder_id = :folderId
+                AND e.error_type = 'PERMISSION_REVOKED'
+                AND e.severity = 'ERROR'
+          )
+        ORDER BY COALESCE(s.completed_timestamp, s.started_timestamp) DESC, s.started_timestamp DESC, s.rowid DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getLatestReliableInventorySessionForFolder(folderId: String): ScanSessionEntity?
+
+    /**
+     * Variante leggera che restituisce solo l'ID dell'ultima sessione con inventario affidabile per [folderId].
+     */
+    @Query(
+        """
+        SELECT s.id
+        FROM scan_sessions s
+        WHERE s.scan_phase = 'COMPLETED'
+          AND s.status IN ('COMPLETED', 'COMPLETED_WITH_ERRORS')
+          AND EXISTS (
+              SELECT 1 FROM scanned_documents d
+              WHERE d.scan_session_id = s.id
+                AND d.backup_folder_id = :folderId
+                AND d.is_directory = 1
+                AND d.relative_path = ''
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM pending_directories p
+              WHERE p.scan_session_id = s.id
+                AND p.backup_folder_id = :folderId
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM scan_errors e
+              WHERE e.scan_session_id = s.id
+                AND e.backup_folder_id = :folderId
+                AND e.error_phase = 'DISCOVERY'
+                AND e.severity = 'ERROR'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM scan_errors e
+              WHERE e.scan_session_id = s.id
+                AND e.backup_folder_id = :folderId
+                AND e.error_type = 'PERMISSION_REVOKED'
+                AND e.severity = 'ERROR'
+          )
+        ORDER BY COALESCE(s.completed_timestamp, s.started_timestamp) DESC, s.started_timestamp DESC, s.rowid DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getLatestReliableInventorySessionIdForFolder(folderId: String): String?
+
     @Query("DELETE FROM scan_sessions WHERE id NOT IN (:keepIds)")
     suspend fun deleteSessionsExcept(keepIds: List<String>): Int
 

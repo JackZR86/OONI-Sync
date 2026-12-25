@@ -108,4 +108,15 @@ data class ScannedDocumentEntity(
         } catch (e: Exception) {
             FingerprintStatus.FAILED
         }
+
+    /**
+     * Vero esclusivamente se il documento è un file incluso con impronta SHA-256
+     * effettivamente verificata ([FingerprintStatus.COMPUTED] o [FingerprintStatus.REUSED_CACHE]).
+     */
+    val isFingerprintVerified: Boolean
+        get() = !isDirectory &&
+            !isExcluded &&
+            (parsedFingerprintStatus == FingerprintStatus.COMPUTED ||
+                parsedFingerprintStatus == FingerprintStatus.REUSED_CACHE) &&
+            !sha256Hex.isNullOrBlank()
 }
