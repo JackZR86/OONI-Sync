@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Android Studio / Gradle / configurazioni locali
+/.idea/
+/android-backup/.idea/
+/android-backup/.gradle/
+/android-backup/local.properties
+/android-backup/gradle/gradle-daemon-jvm.properties
