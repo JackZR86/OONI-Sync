@@ -886,10 +886,9 @@ private fun DriveRootFolderSection(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     text = "Cartella Radice Backup (Drive)",
@@ -898,7 +897,8 @@ private fun DriveRootFolderSection(
                 )
                 Button(
                     onClick = onCheckOrCreateRootFolder,
-                    enabled = !isBusy && rootFolderState !is com.androidbackup.app.data.drive.DriveRootFolderState.Checking && rootFolderState !is com.androidbackup.app.data.drive.DriveRootFolderState.Creating
+                    enabled = !isBusy && rootFolderState !is com.androidbackup.app.data.drive.DriveRootFolderState.Checking && rootFolderState !is com.androidbackup.app.data.drive.DriveRootFolderState.Creating,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Verifica o Crea Cartella")
                 }
